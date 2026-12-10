@@ -18,6 +18,7 @@ function showLoader(msg = "Processing on Python server (first wake-up may take ~
   loaderText.textContent = msg;
   loader.classList.remove("hidden");
 }
+
 function hideLoader() {
   loader.classList.add("hidden");
 }
@@ -31,12 +32,42 @@ function triggerDownload(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
-// Top Navigation Tabs
+function syncSharedFileUI() {
+  const label = currentFile
+    ? `Active file ready: ${currentFile.name} (no re-selection needed)`
+    : "No PDF loaded yet (choose one below).";
+  document.querySelectorAll(".shared-file-note").forEach((el) => {
+    el.textContent = label;
+  });
+  document.getElementById("runOcrBtn").disabled = !currentFile;
+  document.getElementById("downloadCurrentBtn").disabled = !currentFile;
+  document.getElementById("applySkewBtn").disabled = !currentFile;
+}
+
+function resolvePdfFile(inputEl) {
+  if (inputEl && inputEl.files && inputEl.files[0]) {
+    currentFile = inputEl.files[0];
+    syncSharedFileUI();
+    return currentFile;
+  }
+  return currentFile;
+}
+
+// Top Navigation Tabs (keeps currentFile across all tabs)
 document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
+  btn.addEventListener("click", async () => {
     document.querySelectorAll(".tab, .panel").forEach((el) => el.classList.remove("active"));
     btn.classList.add("active");
     document.getElementById(`panel-${btn.dataset.mode}`).classList.add("active");
+    syncSharedFileUI();
+
+    if (btn.dataset.mode === "studio" && currentFile) {
+      if (!pdfDoc) {
+        await loadPdfBlob(currentFile, currentFile.name);
+      } else {
+        await renderPage(currentPage);
+      }
+    }
   });
 });
 
@@ -48,8 +79,7 @@ document.querySelectorAll(".pill").forEach((pill) => {
     activeTool = pill.dataset.tool;
     document.getElementById(`tool-${activeTool}`).classList.add("active");
 
-    const overlay = document.getElementById("textOverlayLayer");
-    overlay.innerHTML = "";
+    document.getElementById("textOverlayLayer").innerHTML = "";
     selectedBlock = null;
     document.getElementById("applyEditTextBtn").disabled = true;
 
@@ -70,7 +100,6 @@ async function renderPage(num) {
   canvas.width = currentViewport.width;
   canvas.height = currentViewport.height;
 
-  // Apply live CSS preview tilt when Skew tool is active
   const skewAngle = activeTool === "skew" ? parseFloat(document.getElementById("skewSlider").value) : 0;
   canvas.style.transform = `rotate(${skewAngle}deg)`;
 
@@ -79,12 +108,11 @@ async function renderPage(num) {
   document.getElementById("pageIndicator").textContent = `${num} / ${pdfDoc.numPages}`;
   document.getElementById("prevPage").disabled = num <= 1;
   document.getElementById("nextPage").disabled = num >= pdfDoc.numPages;
-  document.getElementById("downloadCurrentBtn").disabled = false;
-  document.getElementById("applySkewBtn").disabled = false;
+  syncSharedFileUI();
 
   if (activeTool === "edit-text") {
     await loadEditableTextBlocks();
-  } else {
+  } else if (activeTool !== "ocr") {
     document.getElementById("textOverlayLayer").innerHTML = "";
   }
 }
@@ -111,10 +139,24 @@ document.getElementById("downloadCurrentBtn").addEventListener("click", () => {
 });
 
 // Pagination & Zoom
-document.getElementById("prevPage").addEventListener("click", () => { if (currentPage > 1) renderPage(--currentPage); });
-document.getElementById("nextPage").addEventListener("click", () => { if (pdfDoc && currentPage < pdfDoc.numPages) renderPage(++currentPage); });
-document.getElementById("zoomInBtn").addEventListener("click", () => { if (pdfDoc) { currentScale = Math.min(2.5, currentScale + 0.2); renderPage(currentPage); } });
-document.getElementById("zoomOutBtn").addEventListener("click", () => { if (pdfDoc) { currentScale = Math.max(0.5, currentScale - 0.2); renderPage(currentPage); } });
+document.getElementById("prevPage").addEventListener("click", () => {
+  if (currentPage > 1) renderPage(--currentPage);
+});
+document.getElementById("nextPage").addEventListener("click", () => {
+  if (pdfDoc && currentPage < pdfDoc.numPages) renderPage(++currentPage);
+});
+document.getElementById("zoomInBtn").addEventListener("click", () => {
+  if (pdfDoc) {
+    currentScale = Math.min(2.5, currentScale + 0.2);
+    renderPage(currentPage);
+  }
+});
+document.getElementById("zoomOutBtn").addEventListener("click", () => {
+  if (pdfDoc) {
+    currentScale = Math.max(0.5, currentScale - 0.2);
+    renderPage(currentPage);
+  }
+});
 
 // TOOL A: Click Canvas to Add New Text
 document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
@@ -164,8 +206,8 @@ async function loadEditableTextBlocks() {
       box.className = "text-box-hit";
       box.style.left = `${x0 * currentViewport.scale}px`;
       box.style.top = `${y0 * currentViewport.scale}px`;
-      box.style.width = `${(x1 - x0) * currentViewport.scale}px`;
-      box.style.height = `${(y1 - y0) * currentViewport.scale}px`;
+      box.style.width = `${Math.max(8, (x1 - x0) * currentViewport.scale)}px`;
+      box.style.height = `${Math.max(8, (y1 - y0) * currentViewport.scale)}px`;
 
       box.addEventListener("click", (ev) => {
         ev.stopPropagation();
@@ -178,7 +220,8 @@ async function loadEditableTextBlocks() {
       });
       overlay.appendChild(box);
     });
-    document.getElementById("statusBar").textContent = `Found ${data.blocks.length} editable text blocks.`;
+    document.getElementById("statusBar").textContent =
+      `Found ${data.blocks.length} selectable text blocks (if 0, try OCR Scan).`;
   } catch {
     document.getElementById("statusBar").textContent = "Could not detect text blocks.";
   } finally {
@@ -207,6 +250,7 @@ document.getElementById("applyEditTextBtn").addEventListener("click", async () =
     selectedBlock = null;
     document.getElementById("applyEditTextBtn").disabled = true;
     await loadPdfBlob(await res.blob(), "text_edited.pdf");
+    document.getElementById("statusBar").textContent = "Text updated!";
   } catch {
     alert("Error replacing text.");
   } finally {
@@ -214,7 +258,58 @@ document.getElementById("applyEditTextBtn").addEventListener("click", async () =
   }
 });
 
-// TOOL C: Skew & Rotate Live Preview + Backend Apply
+// TOOL C: OCR Scan for Non-Selectable / Scanned PDFs
+document.getElementById("runOcrBtn").addEventListener("click", async () => {
+  if (!currentFile || !currentViewport) return alert("Open a PDF first.");
+  const overlay = document.getElementById("textOverlayLayer");
+  overlay.innerHTML = "";
+  selectedBlock = null;
+
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("page_num", currentPage - 1);
+  fd.append("lang", document.getElementById("ocrLangSelect").value);
+
+  showLoader("Running Tesseract OCR on scanned page...");
+  try {
+    const res = await fetch(`${API_BASE}/api/ocr-page`, { method: "POST", body: fd });
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    document.getElementById("ocrResultText").value = data.text || "(No text detected)";
+
+    (data.blocks || []).forEach((blk) => {
+      const [x0, y0, x1, y1] = blk.bbox;
+      const box = document.createElement("div");
+      box.className = "text-box-hit";
+      box.title = blk.text;
+      box.style.left = `${x0 * currentViewport.scale}px`;
+      box.style.top = `${y0 * currentViewport.scale}px`;
+      box.style.width = `${Math.max(8, (x1 - x0) * currentViewport.scale)}px`;
+      box.style.height = `${Math.max(8, (y1 - y0) * currentViewport.scale)}px`;
+
+      box.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.querySelectorAll(".text-box-hit").forEach((b) => b.classList.remove("selected"));
+        box.classList.add("selected");
+        selectedBlock = blk;
+        document.getElementById("editTextInput").value = blk.text;
+        document.getElementById("editFontSize").value = blk.font_size || 12;
+        document.getElementById("applyEditTextBtn").disabled = false;
+        document.getElementById("statusBar").textContent =
+          `Selected "${blk.text}" — switch to Edit Text to replace it.`;
+      });
+      overlay.appendChild(box);
+    });
+
+    document.getElementById("statusBar").textContent = `OCR complete (${data.blocks.length} words found).`;
+  } catch {
+    alert("OCR request failed. Check backend logs.");
+  } finally {
+    hideLoader();
+  }
+});
+
+// TOOL D: Skew & Rotate Live Preview + Backend Apply
 const skewSlider = document.getElementById("skewSlider");
 skewSlider.addEventListener("input", () => {
   document.getElementById("skewVal").textContent = `${parseFloat(skewSlider.value).toFixed(1)}°`;
@@ -264,16 +359,19 @@ document.getElementById("mergeBtn").addEventListener("click", async () => {
   try {
     const res = await fetch(`${API_BASE}/api/merge`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "merged.pdf");
-  } finally { hideLoader(); }
+  } finally {
+    hideLoader();
+  }
 });
 
-// SPLIT PDF
+// SPLIT PDF (uses newly chosen file or active currentFile)
+document.getElementById("splitFileInput").addEventListener("change", () => syncSharedFileUI());
 document.getElementById("splitModeSelect").addEventListener("change", (e) => {
   document.getElementById("splitRangeGroup").style.display = e.target.value === "range" ? "block" : "none";
 });
 document.getElementById("splitBtn").addEventListener("click", async () => {
-  const file = document.getElementById("splitFileInput").files[0];
-  if (!file) return alert("Select a PDF file.");
+  const file = resolvePdfFile(document.getElementById("splitFileInput"));
+  if (!file) return alert("Open or select a PDF file first.");
   const mode = document.getElementById("splitModeSelect").value;
   const fd = new FormData();
   fd.append("file", file);
@@ -283,20 +381,25 @@ document.getElementById("splitBtn").addEventListener("click", async () => {
   try {
     const res = await fetch(`${API_BASE}/api/split`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), mode === "all_zip" ? "split_pages.zip" : "extracted.pdf");
-  } finally { hideLoader(); }
+  } finally {
+    hideLoader();
+  }
 });
 
 // CONVERTERS
+document.getElementById("pdfToDocxInput").addEventListener("change", () => syncSharedFileUI());
 document.getElementById("pdfToDocxBtn").addEventListener("click", async () => {
-  const file = document.getElementById("pdfToDocxInput").files[0];
-  if (!file) return alert("Select a PDF file.");
+  const file = resolvePdfFile(document.getElementById("pdfToDocxInput"));
+  if (!file) return alert("Open or select a PDF file first.");
   const fd = new FormData();
   fd.append("file", file);
   showLoader("Converting PDF to Word (.docx)...");
   try {
     const res = await fetch(`${API_BASE}/api/convert/pdf-to-docx`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "converted.docx");
-  } finally { hideLoader(); }
+  } finally {
+    hideLoader();
+  }
 });
 
 document.getElementById("docxToPdfBtn").addEventListener("click", async () => {
@@ -308,12 +411,15 @@ document.getElementById("docxToPdfBtn").addEventListener("click", async () => {
   try {
     const res = await fetch(`${API_BASE}/api/convert/docx-to-pdf`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "converted.pdf");
-  } finally { hideLoader(); }
+  } finally {
+    hideLoader();
+  }
 });
 
+document.getElementById("pdfToImgInput").addEventListener("change", () => syncSharedFileUI());
 document.getElementById("pdfToImgBtn").addEventListener("click", async () => {
-  const file = document.getElementById("pdfToImgInput").files[0];
-  if (!file) return alert("Select a PDF file.");
+  const file = resolvePdfFile(document.getElementById("pdfToImgInput"));
+  if (!file) return alert("Open or select a PDF file first.");
   const fd = new FormData();
   fd.append("file", file);
   fd.append("dpi", document.getElementById("imgDpiSelect").value);
@@ -322,7 +428,9 @@ document.getElementById("pdfToImgBtn").addEventListener("click", async () => {
   try {
     const res = await fetch(`${API_BASE}/api/convert/pdf-to-images`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "pages_images.zip");
-  } finally { hideLoader(); }
+  } finally {
+    hideLoader();
+  }
 });
 
 document.getElementById("imgToPdfBtn").addEventListener("click", async () => {
@@ -334,5 +442,7 @@ document.getElementById("imgToPdfBtn").addEventListener("click", async () => {
   try {
     const res = await fetch(`${API_BASE}/api/convert/images-to-pdf`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "images_combined.pdf");
-  } finally { hideLoader(); }
+  } finally {
+    hideLoader();
+  }
 });
