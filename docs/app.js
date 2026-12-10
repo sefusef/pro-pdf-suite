@@ -1,5 +1,5 @@
 // Replace with your deployed Render / Railway / Fly.io backend URL
-const API_BASE = "https://your-pdf-backend.onrender.com";
+const API_BASE = "https://pro-pdf-suite.onrender.com";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc =
   "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
