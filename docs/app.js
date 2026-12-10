@@ -1,4 +1,3 @@
-// Replace with your deployed Render / Railway / Fly.io backend URL
 const API_BASE = "https://pro-pdf-suite.onrender.com";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -7,117 +6,21 @@ pdfjsLib.GlobalWorkerOptions.workerSrc =
 let currentFile = null;
 let pdfDoc = null;
 let currentPage = 1;
+let currentScale = window.innerWidth < 768 ? 1.0 : 1.35;
 let currentViewport = null;
+let activeTool = "add-text";
+let selectedBlock = null;
 
-// Tab Switching
-document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".tab, .panel").forEach((el) => el.classList.remove("active"));
-    btn.classList.add("active");
-    document.getElementById(`panel-${btn.dataset.mode}`).classList.add("active");
-  });
-});
+const loader = document.getElementById("globalLoader");
+const loaderText = document.getElementById("loaderText");
 
-// Render PDF Page onto Canvas
-async function renderPage(num) {
-  const page = await pdfDoc.getPage(num);
-  const scale = 1.4;
-  currentViewport = page.getViewport({ scale });
-
-  const canvas = document.getElementById("pdfCanvas");
-  const ctx = canvas.getContext("2d");
-  canvas.width = currentViewport.width;
-  canvas.height = currentViewport.height;
-
-  await page.render({ canvasContext: ctx, viewport: currentViewport }).promise;
-  document.getElementById("pageIndicator").textContent = `Page ${num} / ${pdfDoc.numPages}`;
-  document.getElementById("prevPage").disabled = num <= 1;
-  document.getElementById("nextPage").disabled = num >= pdfDoc.numPages;
+function showLoader(msg = "Processing on Python server (first wake-up may take ~45s)...") {
+  loaderText.textContent = msg;
+  loader.classList.remove("hidden");
 }
-
-// Load PDF File
-document.getElementById("editFileInput").addEventListener("change", async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
-  currentFile = file;
-  const arrayBuffer = await file.arrayBuffer();
-  pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-  currentPage = 1;
-  await renderPage(currentPage);
-});
-
-document.getElementById("prevPage").addEventListener("click", () => {
-  if (currentPage > 1) renderPage(--currentPage);
-});
-document.getElementById("nextPage").addEventListener("click", () => {
-  if (pdfDoc && currentPage < pdfDoc.numPages) renderPage(++currentPage);
-});
-
-// Click Canvas -> Convert Pixel Coords to PDF Points -> Send to Python API
-document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
-  if (!currentFile || !currentViewport) return;
-
-  const rect = e.target.getBoundingClientRect();
-  const canvasX = e.clientX - rect.left;
-  const canvasY = e.clientY - rect.top;
-
-  // Convert screen pixels back to 72-DPI PDF points
-  const pdfX = canvasX / currentViewport.scale;
-  const pdfY = canvasY / currentViewport.scale;
-
-  const status = document.getElementById("statusMsg");
-  status.textContent = "Applying edit on Python backend...";
-
-  const formData = new FormData();
-  formData.append("file", currentFile);
-  formData.append("page_num", currentPage - 1);
-  formData.append("text", document.getElementById("stampText").value);
-  formData.append("x", pdfX.toFixed(2));
-  formData.append("y", pdfY.toFixed(2));
-  formData.append("font_size", document.getElementById("fontSize").value);
-  formData.append("color_hex", document.getElementById("fontColor").value);
-
-  const res = await fetch(`${API_BASE}/api/edit-text`, { method: "POST", body: formData });
-  if (!res.ok) {
-    status.textContent = "Error processing PDF.";
-    return;
-  }
-
-  const updatedBlob = await res.blob();
-  currentFile = new File([updatedBlob], "edited.pdf", { type: "application/pdf" });
-
-  // Refresh canvas preview and trigger download
-  const buf = await updatedBlob.arrayBuffer();
-  pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
-  await renderPage(currentPage);
-  triggerDownload(updatedBlob, "edited.pdf");
-  status.textContent = "Edit applied and downloaded!";
-});
-
-// Merge PDFs
-document.getElementById("mergeBtn").addEventListener("click", async () => {
-  const files = document.getElementById("mergeFilesInput").files;
-  if (files.length < 2) return alert("Select at least 2 PDF files.");
-
-  const formData = new FormData();
-  for (const f of files) formData.append("files", f);
-
-  const res = await fetch(`${API_BASE}/api/merge`, { method: "POST", body: formData });
-  if (res.ok) triggerDownload(await res.blob(), "merged.pdf");
-});
-
-// Convert PDF to PNG ZIP
-document.getElementById("convertBtn").addEventListener("click", async () => {
-  const file = document.getElementById("convertFileInput").files[0];
-  if (!file) return alert("Select a PDF file.");
-
-  const formData = new FormData();
-  formData.append("file", file);
-  formData.append("dpi", document.getElementById("dpiSelect").value);
-
-  const res = await fetch(`${API_BASE}/api/convert/to-images`, { method: "POST", body: formData });
-  if (res.ok) triggerDownload(await res.blob(), "pages_png.zip");
-});
+function hideLoader() {
+  loader.classList.add("hidden");
+}
 
 function triggerDownload(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -127,3 +30,309 @@ function triggerDownload(blob, filename) {
   a.click();
   URL.revokeObjectURL(url);
 }
+
+// Top Navigation Tabs
+document.querySelectorAll(".tab").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab, .panel").forEach((el) => el.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById(`panel-${btn.dataset.mode}`).classList.add("active");
+  });
+});
+
+// Studio Sub-tool Switcher
+document.querySelectorAll(".pill").forEach((pill) => {
+  pill.addEventListener("click", async () => {
+    document.querySelectorAll(".pill, .tool-box").forEach((el) => el.classList.remove("active"));
+    pill.classList.add("active");
+    activeTool = pill.dataset.tool;
+    document.getElementById(`tool-${activeTool}`).classList.add("active");
+
+    const overlay = document.getElementById("textOverlayLayer");
+    overlay.innerHTML = "";
+    selectedBlock = null;
+    document.getElementById("applyEditTextBtn").disabled = true;
+
+    if (activeTool === "edit-text" && currentFile) {
+      await loadEditableTextBlocks();
+    }
+  });
+});
+
+// Render PDF Page on Canvas
+async function renderPage(num) {
+  if (!pdfDoc) return;
+  const page = await pdfDoc.getPage(num);
+  currentViewport = page.getViewport({ scale: currentScale });
+
+  const canvas = document.getElementById("pdfCanvas");
+  const ctx = canvas.getContext("2d");
+  canvas.width = currentViewport.width;
+  canvas.height = currentViewport.height;
+
+  // Apply live CSS preview tilt when Skew tool is active
+  const skewAngle = activeTool === "skew" ? parseFloat(document.getElementById("skewSlider").value) : 0;
+  canvas.style.transform = `rotate(${skewAngle}deg)`;
+
+  await page.render({ canvasContext: ctx, viewport: currentViewport }).promise;
+
+  document.getElementById("pageIndicator").textContent = `${num} / ${pdfDoc.numPages}`;
+  document.getElementById("prevPage").disabled = num <= 1;
+  document.getElementById("nextPage").disabled = num >= pdfDoc.numPages;
+  document.getElementById("downloadCurrentBtn").disabled = false;
+  document.getElementById("applySkewBtn").disabled = false;
+
+  if (activeTool === "edit-text") {
+    await loadEditableTextBlocks();
+  } else {
+    document.getElementById("textOverlayLayer").innerHTML = "";
+  }
+}
+
+async function loadPdfBlob(blob, filename = "edited.pdf") {
+  currentFile = new File([blob], filename, { type: "application/pdf" });
+  const buf = await blob.arrayBuffer();
+  pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
+  if (currentPage > pdfDoc.numPages) currentPage = pdfDoc.numPages;
+  await renderPage(currentPage);
+}
+
+// Open PDF in Studio
+document.getElementById("studioFileInput").addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  currentPage = 1;
+  await loadPdfBlob(file, file.name);
+  document.getElementById("statusBar").textContent = `Loaded: ${file.name}`;
+});
+
+document.getElementById("downloadCurrentBtn").addEventListener("click", () => {
+  if (currentFile) triggerDownload(currentFile, currentFile.name);
+});
+
+// Pagination & Zoom
+document.getElementById("prevPage").addEventListener("click", () => { if (currentPage > 1) renderPage(--currentPage); });
+document.getElementById("nextPage").addEventListener("click", () => { if (pdfDoc && currentPage < pdfDoc.numPages) renderPage(++currentPage); });
+document.getElementById("zoomInBtn").addEventListener("click", () => { if (pdfDoc) { currentScale = Math.min(2.5, currentScale + 0.2); renderPage(currentPage); } });
+document.getElementById("zoomOutBtn").addEventListener("click", () => { if (pdfDoc) { currentScale = Math.max(0.5, currentScale - 0.2); renderPage(currentPage); } });
+
+// TOOL A: Click Canvas to Add New Text
+document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
+  if (!currentFile || !currentViewport || activeTool !== "add-text") return;
+
+  const rect = e.target.getBoundingClientRect();
+  const pdfX = (e.clientX - rect.left) / currentViewport.scale;
+  const pdfY = (e.clientY - rect.top) / currentViewport.scale;
+
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("page_num", currentPage - 1);
+  fd.append("text", document.getElementById("addTextInput").value);
+  fd.append("x", pdfX.toFixed(2));
+  fd.append("y", pdfY.toFixed(2));
+  fd.append("font_size", document.getElementById("addFontSize").value);
+  fd.append("color_hex", document.getElementById("addFontColor").value);
+
+  showLoader("Inserting text...");
+  try {
+    const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
+    if (!res.ok) throw new Error();
+    await loadPdfBlob(await res.blob(), "edited.pdf");
+    document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
+  } catch {
+    alert("Failed to add text. Check backend connection.");
+  } finally {
+    hideLoader();
+  }
+});
+
+// TOOL B: Fetch & Highlight Existing Text Blocks for Editing
+async function loadEditableTextBlocks() {
+  const overlay = document.getElementById("textOverlayLayer");
+  overlay.innerHTML = "";
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("page_num", currentPage - 1);
+
+  showLoader("Detecting editable text blocks...");
+  try {
+    const res = await fetch(`${API_BASE}/api/get-text-blocks`, { method: "POST", body: fd });
+    const data = await res.json();
+    data.blocks.forEach((blk) => {
+      const [x0, y0, x1, y1] = blk.bbox;
+      const box = document.createElement("div");
+      box.className = "text-box-hit";
+      box.style.left = `${x0 * currentViewport.scale}px`;
+      box.style.top = `${y0 * currentViewport.scale}px`;
+      box.style.width = `${(x1 - x0) * currentViewport.scale}px`;
+      box.style.height = `${(y1 - y0) * currentViewport.scale}px`;
+
+      box.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.querySelectorAll(".text-box-hit").forEach((b) => b.classList.remove("selected"));
+        box.classList.add("selected");
+        selectedBlock = blk;
+        document.getElementById("editTextInput").value = blk.text;
+        document.getElementById("editFontSize").value = blk.font_size;
+        document.getElementById("applyEditTextBtn").disabled = false;
+      });
+      overlay.appendChild(box);
+    });
+    document.getElementById("statusBar").textContent = `Found ${data.blocks.length} editable text blocks.`;
+  } catch {
+    document.getElementById("statusBar").textContent = "Could not detect text blocks.";
+  } finally {
+    hideLoader();
+  }
+}
+
+document.getElementById("applyEditTextBtn").addEventListener("click", async () => {
+  if (!currentFile || !selectedBlock) return;
+  const [x0, y0, x1, y1] = selectedBlock.bbox;
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("page_num", currentPage - 1);
+  fd.append("x0", x0);
+  fd.append("y0", y0);
+  fd.append("x1", x1);
+  fd.append("y1", y1);
+  fd.append("new_text", document.getElementById("editTextInput").value);
+  fd.append("font_size", document.getElementById("editFontSize").value);
+  fd.append("color_hex", document.getElementById("editFontColor").value);
+
+  showLoader("Replacing text block...");
+  try {
+    const res = await fetch(`${API_BASE}/api/replace-text`, { method: "POST", body: fd });
+    if (!res.ok) throw new Error();
+    selectedBlock = null;
+    document.getElementById("applyEditTextBtn").disabled = true;
+    await loadPdfBlob(await res.blob(), "text_edited.pdf");
+  } catch {
+    alert("Error replacing text.");
+  } finally {
+    hideLoader();
+  }
+});
+
+// TOOL C: Skew & Rotate Live Preview + Backend Apply
+const skewSlider = document.getElementById("skewSlider");
+skewSlider.addEventListener("input", () => {
+  document.getElementById("skewVal").textContent = `${parseFloat(skewSlider.value).toFixed(1)}°`;
+  document.getElementById("pdfCanvas").style.transform = `rotate(${skewSlider.value}deg)`;
+});
+document.getElementById("resetSkewBtn").addEventListener("click", () => {
+  skewSlider.value = 0;
+  document.getElementById("skewVal").textContent = "0.0°";
+  document.getElementById("pdfCanvas").style.transform = "rotate(0deg)";
+});
+
+document.getElementById("applySkewBtn").addEventListener("click", async () => {
+  if (!currentFile) return;
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("angle", skewSlider.value);
+  fd.append("rotate_90", document.getElementById("rotate90Select").value);
+  fd.append("page_range", document.getElementById("skewPagesInput").value);
+
+  showLoader("Deskewing & rotating pages...");
+  try {
+    const res = await fetch(`${API_BASE}/api/skew`, { method: "POST", body: fd });
+    if (!res.ok) throw new Error();
+    skewSlider.value = 0;
+    document.getElementById("skewVal").textContent = "0.0°";
+    document.getElementById("rotate90Select").value = "0";
+    await loadPdfBlob(await res.blob(), "deskewed.pdf");
+    document.getElementById("statusBar").textContent = "Pages deskewed/rotated!";
+  } catch {
+    alert("Skew operation failed.");
+  } finally {
+    hideLoader();
+  }
+});
+
+// MERGE PDFS
+document.getElementById("mergeFilesInput").addEventListener("change", (e) => {
+  const list = document.getElementById("mergeFileList");
+  list.innerHTML = Array.from(e.target.files).map((f, i) => `<li>${i + 1}. ${f.name}</li>`).join("");
+});
+document.getElementById("mergeBtn").addEventListener("click", async () => {
+  const files = document.getElementById("mergeFilesInput").files;
+  if (files.length < 2) return alert("Select at least 2 PDF files.");
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  showLoader("Merging PDFs...");
+  try {
+    const res = await fetch(`${API_BASE}/api/merge`, { method: "POST", body: fd });
+    if (res.ok) triggerDownload(await res.blob(), "merged.pdf");
+  } finally { hideLoader(); }
+});
+
+// SPLIT PDF
+document.getElementById("splitModeSelect").addEventListener("change", (e) => {
+  document.getElementById("splitRangeGroup").style.display = e.target.value === "range" ? "block" : "none";
+});
+document.getElementById("splitBtn").addEventListener("click", async () => {
+  const file = document.getElementById("splitFileInput").files[0];
+  if (!file) return alert("Select a PDF file.");
+  const mode = document.getElementById("splitModeSelect").value;
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("mode", mode);
+  fd.append("ranges", document.getElementById("splitRangeInput").value);
+  showLoader("Splitting PDF...");
+  try {
+    const res = await fetch(`${API_BASE}/api/split`, { method: "POST", body: fd });
+    if (res.ok) triggerDownload(await res.blob(), mode === "all_zip" ? "split_pages.zip" : "extracted.pdf");
+  } finally { hideLoader(); }
+});
+
+// CONVERTERS
+document.getElementById("pdfToDocxBtn").addEventListener("click", async () => {
+  const file = document.getElementById("pdfToDocxInput").files[0];
+  if (!file) return alert("Select a PDF file.");
+  const fd = new FormData();
+  fd.append("file", file);
+  showLoader("Converting PDF to Word (.docx)...");
+  try {
+    const res = await fetch(`${API_BASE}/api/convert/pdf-to-docx`, { method: "POST", body: fd });
+    if (res.ok) triggerDownload(await res.blob(), "converted.docx");
+  } finally { hideLoader(); }
+});
+
+document.getElementById("docxToPdfBtn").addEventListener("click", async () => {
+  const file = document.getElementById("docxToPdfInput").files[0];
+  if (!file) return alert("Select a Word (.docx) file.");
+  const fd = new FormData();
+  fd.append("file", file);
+  showLoader("Converting Word (.docx) to PDF...");
+  try {
+    const res = await fetch(`${API_BASE}/api/convert/docx-to-pdf`, { method: "POST", body: fd });
+    if (res.ok) triggerDownload(await res.blob(), "converted.pdf");
+  } finally { hideLoader(); }
+});
+
+document.getElementById("pdfToImgBtn").addEventListener("click", async () => {
+  const file = document.getElementById("pdfToImgInput").files[0];
+  if (!file) return alert("Select a PDF file.");
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("dpi", document.getElementById("imgDpiSelect").value);
+  fd.append("fmt", document.getElementById("imgFmtSelect").value);
+  showLoader("Rendering PDF pages to images...");
+  try {
+    const res = await fetch(`${API_BASE}/api/convert/pdf-to-images`, { method: "POST", body: fd });
+    if (res.ok) triggerDownload(await res.blob(), "pages_images.zip");
+  } finally { hideLoader(); }
+});
+
+document.getElementById("imgToPdfBtn").addEventListener("click", async () => {
+  const files = document.getElementById("imgToPdfInput").files;
+  if (!files.length) return alert("Select one or more images.");
+  const fd = new FormData();
+  for (const f of files) fd.append("files", f);
+  showLoader("Combining images into PDF...");
+  try {
+    const res = await fetch(`${API_BASE}/api/convert/images-to-pdf`, { method: "POST", body: fd });
+    if (res.ok) triggerDownload(await res.blob(), "images_combined.pdf");
+  } finally { hideLoader(); }
+});
