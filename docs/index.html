@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
-  <title>ProPDF Studio — Full PDF Editor & Converter</title>
+  <title>ProPDF Studio — Full PDF Editor, OCR & Converter</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <h1>ProPDF Studio</h1>
     </div>
     <nav class="tabs" id="mainTabs">
-      <button class="tab active" data-mode="studio">Edit & Skew</button>
+      <button class="tab active" data-mode="studio">Edit & OCR</button>
       <button class="tab" data-mode="merge">Merge</button>
       <button class="tab" data-mode="split">Split</button>
       <button class="tab" data-mode="convert">Convert</button>
@@ -22,22 +22,23 @@
   </header>
 
   <main class="workspace">
-    <!-- 1. VISUAL EDITOR & SKEW STUDIO -->
+    <!-- 1. VISUAL EDITOR, OCR & SKEW STUDIO -->
     <section id="panel-studio" class="panel active">
       <aside class="sidebar">
         <div class="file-actions">
           <label class="btn primary full">
-            📂 Open PDF
+            Open PDF
             <input type="file" id="studioFileInput" accept="application/pdf" hidden />
           </label>
-          <button id="downloadCurrentBtn" class="btn secondary full" disabled>⬇ Save PDF</button>
+          <button id="downloadCurrentBtn" class="btn secondary full" disabled>Save PDF</button>
         </div>
 
         <!-- Sub-tool switcher -->
         <div class="subtool-pills">
           <button class="pill active" data-tool="add-text">+ Add Text</button>
-          <button class="pill" data-tool="edit-text">✎ Edit Text</button>
-          <button class="pill" data-tool="skew">📐 Skew / Rotate</button>
+          <button class="pill" data-tool="edit-text">Edit Text</button>
+          <button class="pill" data-tool="ocr">OCR Scan</button>
+          <button class="pill" data-tool="skew">Skew</button>
         </div>
 
         <!-- Tool A: Add Text -->
@@ -59,7 +60,7 @@
 
         <!-- Tool B: Edit Existing Text -->
         <div id="tool-edit-text" class="tool-box">
-          <p class="hint">Tap any highlighted text box on the PDF to modify or delete it.</p>
+          <p class="hint">Tap any highlighted text box on the PDF to modify or clear it.</p>
           <label>Selected Text Block</label>
           <textarea id="editTextInput" rows="3" placeholder="Tap a highlighted box on the page..."></textarea>
           <div class="row">
@@ -75,7 +76,22 @@
           <button id="applyEditTextBtn" class="btn primary full" disabled>Apply Text Change</button>
         </div>
 
-        <!-- Tool C: Skew & Rotate -->
+        <!-- Tool C: OCR Scan for Non-Selectable PDFs -->
+        <div id="tool-ocr" class="tool-box">
+          <p class="hint">Extract text from scanned/image PDFs, then tap any detected word box to edit it.</p>
+          <label>OCR Language</label>
+          <select id="ocrLangSelect">
+            <option value="eng">English (eng)</option>
+            <option value="swa">Swahili (swa)</option>
+            <option value="ara">Arabic (ara)</option>
+            <option value="fra">French (fra)</option>
+          </select>
+          <button id="runOcrBtn" class="btn primary full" disabled>Run OCR on Current Page</button>
+          <label>Recognized OCR Text</label>
+          <textarea id="ocrResultText" rows="4" placeholder="Recognized text appears here..."></textarea>
+        </div>
+
+        <!-- Tool D: Skew & Rotate -->
         <div id="tool-skew" class="tool-box">
           <p class="hint">Straighten crooked scans or rotate pages.</p>
           <label>Fine Skew Angle: <strong id="skewVal">0.0°</strong></label>
@@ -96,10 +112,10 @@
 
         <!-- Page Navigation & Zoom -->
         <div class="page-controls">
-          <button id="prevPage" class="btn ghost" disabled>◀</button>
+          <button id="prevPage" class="btn ghost" disabled>Prev</button>
           <span id="pageIndicator">0 / 0</span>
-          <button id="nextPage" class="btn ghost" disabled>▶</button>
-          <button id="zoomOutBtn" class="btn ghost">−</button>
+          <button id="nextPage" class="btn ghost" disabled>Next</button>
+          <button id="zoomOutBtn" class="btn ghost">-</button>
           <button id="zoomInBtn" class="btn ghost">+</button>
         </div>
 
@@ -129,7 +145,7 @@
     <section id="panel-split" class="panel">
       <div class="card">
         <h2>Split & Extract PDF Pages</h2>
-        <p class="hint">Extract specific page numbers or split every page into separate PDFs.</p>
+        <p class="hint shared-file-note">No PDF loaded yet (choose one below).</p>
         <input type="file" id="splitFileInput" accept="application/pdf" class="file-drop" />
         <label>Split Mode</label>
         <select id="splitModeSelect">
@@ -149,15 +165,15 @@
       <div class="converter-grid">
         <!-- PDF to DOCX -->
         <div class="card">
-          <h3>PDF → Word (.DOCX)</h3>
-          <p class="hint">Convert PDF text & layout into an editable Microsoft Word file.</p>
+          <h3>PDF to Word (.DOCX)</h3>
+          <p class="hint shared-file-note">No PDF loaded yet (choose one below).</p>
           <input type="file" id="pdfToDocxInput" accept="application/pdf" class="file-drop" />
           <button id="pdfToDocxBtn" class="btn primary full">Convert to DOCX</button>
         </div>
 
         <!-- DOCX to PDF -->
         <div class="card">
-          <h3>Word (.DOCX) → PDF</h3>
+          <h3>Word (.DOCX) to PDF</h3>
           <p class="hint">Convert Word documents into clean, print-ready PDFs.</p>
           <input type="file" id="docxToPdfInput" accept=".doc,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" class="file-drop" />
           <button id="docxToPdfBtn" class="btn primary full">Convert to PDF</button>
@@ -165,8 +181,8 @@
 
         <!-- PDF to Images -->
         <div class="card">
-          <h3>PDF → Images (PNG / JPG)</h3>
-          <p class="hint">Export every PDF page as high-resolution images in a ZIP archive.</p>
+          <h3>PDF to Images (PNG / JPG)</h3>
+          <p class="hint shared-file-note">No PDF loaded yet (choose one below).</p>
           <input type="file" id="pdfToImgInput" accept="application/pdf" class="file-drop" />
           <div class="row">
             <select id="imgDpiSelect">
@@ -183,7 +199,7 @@
 
         <!-- Images to PDF -->
         <div class="card">
-          <h3>Images → Single PDF</h3>
+          <h3>Images to Single PDF</h3>
           <p class="hint">Combine multiple JPG, PNG, or WebP photos into one PDF.</p>
           <input type="file" id="imgToPdfInput" accept="image/*" multiple class="file-drop" />
           <button id="imgToPdfBtn" class="btn primary full">Create PDF from Images</button>
