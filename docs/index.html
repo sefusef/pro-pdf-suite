@@ -2,82 +2,200 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ProPDF Studio — Editor & Converter</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
+  <title>ProPDF Studio — Full PDF Editor & Converter</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <h1>ProPDF Studio</h1>
-    <nav class="tabs">
-      <button class="tab active" data-mode="edit">Visual Editor</button>
-      <button class="tab" data-mode="merge">Merge PDFs</button>
-      <button class="tab" data-mode="convert">Convert to PNG</button>
+    <div class="brand">
+      <span class="logo-badge">PDF</span>
+      <h1>ProPDF Studio</h1>
+    </div>
+    <nav class="tabs" id="mainTabs">
+      <button class="tab active" data-mode="studio">Edit & Skew</button>
+      <button class="tab" data-mode="merge">Merge</button>
+      <button class="tab" data-mode="split">Split</button>
+      <button class="tab" data-mode="convert">Convert</button>
     </nav>
   </header>
 
   <main class="workspace">
-    <!-- VISUAL EDITOR MODE -->
-    <section id="panel-edit" class="panel active">
+    <!-- 1. VISUAL EDITOR & SKEW STUDIO -->
+    <section id="panel-studio" class="panel active">
       <aside class="sidebar">
-        <label class="file-btn">
-          Open PDF
-          <input type="file" id="editFileInput" accept="application/pdf" hidden />
-        </label>
-
-        <div class="control-group">
-          <label>Text to Insert (Click on PDF canvas)</label>
-          <input type="text" id="stampText" value="Approved — 2026" />
+        <div class="file-actions">
+          <label class="btn primary full">
+            📂 Open PDF
+            <input type="file" id="studioFileInput" accept="application/pdf" hidden />
+          </label>
+          <button id="downloadCurrentBtn" class="btn secondary full" disabled>⬇ Save PDF</button>
         </div>
 
-        <div class="control-row">
-          <div>
-            <label>Font Size</label>
-            <input type="number" id="fontSize" value="16" min="6" max="72" />
+        <!-- Sub-tool switcher -->
+        <div class="subtool-pills">
+          <button class="pill active" data-tool="add-text">+ Add Text</button>
+          <button class="pill" data-tool="edit-text">✎ Edit Text</button>
+          <button class="pill" data-tool="skew">📐 Skew / Rotate</button>
+        </div>
+
+        <!-- Tool A: Add Text -->
+        <div id="tool-add-text" class="tool-box active">
+          <p class="hint">Tap anywhere on the page preview to insert text.</p>
+          <label>Text Content</label>
+          <textarea id="addTextInput" rows="2">Approved — 2026</textarea>
+          <div class="row">
+            <div>
+              <label>Size (pt)</label>
+              <input type="number" id="addFontSize" value="16" min="6" max="96" />
+            </div>
+            <div>
+              <label>Color</label>
+              <input type="color" id="addFontColor" value="#1d4ed8" />
+            </div>
           </div>
-          <div>
-            <label>Color</label>
-            <input type="color" id="fontColor" value="#1d4ed8" />
+        </div>
+
+        <!-- Tool B: Edit Existing Text -->
+        <div id="tool-edit-text" class="tool-box">
+          <p class="hint">Tap any highlighted text box on the PDF to modify or delete it.</p>
+          <label>Selected Text Block</label>
+          <textarea id="editTextInput" rows="3" placeholder="Tap a highlighted box on the page..."></textarea>
+          <div class="row">
+            <div>
+              <label>Size (pt)</label>
+              <input type="number" id="editFontSize" value="12" min="6" max="96" />
+            </div>
+            <div>
+              <label>Color</label>
+              <input type="color" id="editFontColor" value="#000000" />
+            </div>
           </div>
+          <button id="applyEditTextBtn" class="btn primary full" disabled>Apply Text Change</button>
         </div>
 
-        <div class="page-nav">
-          <button id="prevPage" disabled>Prev</button>
-          <span id="pageIndicator">Page 0 / 0</span>
-          <button id="nextPage" disabled>Next</button>
+        <!-- Tool C: Skew & Rotate -->
+        <div id="tool-skew" class="tool-box">
+          <p class="hint">Straighten crooked scans or rotate pages.</p>
+          <label>Fine Skew Angle: <strong id="skewVal">0.0°</strong></label>
+          <input type="range" id="skewSlider" min="-25" max="25" step="0.5" value="0" />
+          <div class="row">
+            <button type="button" class="btn ghost" id="resetSkewBtn">Reset 0°</button>
+            <select id="rotate90Select">
+              <option value="0">Rotate: 0°</option>
+              <option value="90">Rotate: +90° CW</option>
+              <option value="180">Rotate: 180°</option>
+              <option value="270">Rotate: 90° CCW</option>
+            </select>
+          </div>
+          <label>Apply To Pages</label>
+          <input type="text" id="skewPagesInput" value="all" placeholder="all or 1, 3-5" />
+          <button id="applySkewBtn" class="btn primary full" disabled>Apply Skew / Rotate</button>
         </div>
 
-        <p id="statusMsg" class="status">Upload a PDF, then click anywhere on the page to stamp text.</p>
+        <!-- Page Navigation & Zoom -->
+        <div class="page-controls">
+          <button id="prevPage" class="btn ghost" disabled>◀</button>
+          <span id="pageIndicator">0 / 0</span>
+          <button id="nextPage" class="btn ghost" disabled>▶</button>
+          <button id="zoomOutBtn" class="btn ghost">−</button>
+          <button id="zoomInBtn" class="btn ghost">+</button>
+        </div>
+
+        <div id="statusBar" class="status">Ready. Open a PDF to start editing.</div>
       </aside>
 
-      <div class="canvas-stage">
-        <canvas id="pdfCanvas"></canvas>
+      <div class="canvas-stage" id="canvasStage">
+        <div class="canvas-wrapper" id="canvasWrapper">
+          <canvas id="pdfCanvas"></canvas>
+          <div id="textOverlayLayer" class="overlay-layer"></div>
+        </div>
       </div>
     </section>
 
-    <!-- MERGE MODE -->
+    <!-- 2. MERGE PDFS -->
     <section id="panel-merge" class="panel">
       <div class="card">
         <h2>Merge Multiple PDFs</h2>
-        <input type="file" id="mergeFilesInput" accept="application/pdf" multiple />
-        <button id="mergeBtn" class="primary-btn">Merge & Download</button>
+        <p class="hint">Select two or more PDF files to combine into a single document.</p>
+        <input type="file" id="mergeFilesInput" accept="application/pdf" multiple class="file-drop" />
+        <ul id="mergeFileList" class="file-list"></ul>
+        <button id="mergeBtn" class="btn primary full">Merge & Download PDF</button>
       </div>
     </section>
 
-    <!-- CONVERT MODE -->
-    <section id="panel-convert" class="panel">
+    <!-- 3. SPLIT PDF -->
+    <section id="panel-split" class="panel">
       <div class="card">
-        <h2>Convert PDF Pages to High-Res PNGs</h2>
-        <input type="file" id="convertFileInput" accept="application/pdf" />
-        <select id="dpiSelect">
-          <option value="150">150 DPI (Standard)</option>
-          <option value="300">300 DPI (Print Quality)</option>
+        <h2>Split & Extract PDF Pages</h2>
+        <p class="hint">Extract specific page numbers or split every page into separate PDFs.</p>
+        <input type="file" id="splitFileInput" accept="application/pdf" class="file-drop" />
+        <label>Split Mode</label>
+        <select id="splitModeSelect">
+          <option value="range">Extract Page Range (e.g., 1-3, 5)</option>
+          <option value="all_zip">Split Every Page into ZIP</option>
         </select>
-        <button id="convertBtn" class="primary-btn">Convert & Download ZIP</button>
+        <div id="splitRangeGroup">
+          <label>Pages to Extract</label>
+          <input type="text" id="splitRangeInput" value="1-2" placeholder="e.g. 1, 3-5, 8" />
+        </div>
+        <button id="splitBtn" class="btn primary full">Split & Download</button>
+      </div>
+    </section>
+
+    <!-- 4. ALL CONVERTERS -->
+    <section id="panel-convert" class="panel">
+      <div class="converter-grid">
+        <!-- PDF to DOCX -->
+        <div class="card">
+          <h3>PDF → Word (.DOCX)</h3>
+          <p class="hint">Convert PDF text & layout into an editable Microsoft Word file.</p>
+          <input type="file" id="pdfToDocxInput" accept="application/pdf" class="file-drop" />
+          <button id="pdfToDocxBtn" class="btn primary full">Convert to DOCX</button>
+        </div>
+
+        <!-- DOCX to PDF -->
+        <div class="card">
+          <h3>Word (.DOCX) → PDF</h3>
+          <p class="hint">Convert Word documents into clean, print-ready PDFs.</p>
+          <input type="file" id="docxToPdfInput" accept=".doc,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" class="file-drop" />
+          <button id="docxToPdfBtn" class="btn primary full">Convert to PDF</button>
+        </div>
+
+        <!-- PDF to Images -->
+        <div class="card">
+          <h3>PDF → Images (PNG / JPG)</h3>
+          <p class="hint">Export every PDF page as high-resolution images in a ZIP archive.</p>
+          <input type="file" id="pdfToImgInput" accept="application/pdf" class="file-drop" />
+          <div class="row">
+            <select id="imgDpiSelect">
+              <option value="150">150 DPI</option>
+              <option value="300">300 DPI (HD)</option>
+            </select>
+            <select id="imgFmtSelect">
+              <option value="png">PNG</option>
+              <option value="jpg">JPG</option>
+            </select>
+          </div>
+          <button id="pdfToImgBtn" class="btn primary full">Export Images ZIP</button>
+        </div>
+
+        <!-- Images to PDF -->
+        <div class="card">
+          <h3>Images → Single PDF</h3>
+          <p class="hint">Combine multiple JPG, PNG, or WebP photos into one PDF.</p>
+          <input type="file" id="imgToPdfInput" accept="image/*" multiple class="file-drop" />
+          <button id="imgToPdfBtn" class="btn primary full">Create PDF from Images</button>
+        </div>
       </div>
     </section>
   </main>
+
+  <div id="globalLoader" class="loader hidden">
+    <div class="spinner"></div>
+    <p id="loaderText">Processing on Python server...</p>
+  </div>
 
   <script src="app.js"></script>
 </body>
