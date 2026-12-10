@@ -10,8 +10,9 @@ from fastapi.responses import StreamingResponse
 import pymupdf
 from pdf2docx import Converter
 from PIL import Image
+import pytesseract
 
-app = FastAPI(title="ProPDF Studio Engine v2", version="2.0.0")
+app = FastAPI(title="ProPDF Studio Engine", version="2.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -82,10 +83,14 @@ async def add_text(
     doc.save(buf, garbage=4, deflate=True)
     doc.close()
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=edited.pdf"})
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=edited.pdf"},
+    )
 
 
-# 2. INSPECT TEXT BLOCKS ON A PAGE (For interactive text editing)
+# 2. INSPECT TEXT BLOCKS ON A PAGE
 @app.post("/api/get-text-blocks")
 async def get_text_blocks(file: UploadFile = File(...), page_num: int = Form(...)):
     doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
@@ -107,7 +112,7 @@ async def get_text_blocks(file: UploadFile = File(...), page_num: int = Form(...
         full_text = "\n".join(text_lines).strip()
         if full_text:
             blocks.append({
-                "bbox": list(b["bbox"]),  # [x0, y0, x1, y1]
+                "bbox": list(b["bbox"]),
                 "text": full_text,
                 "font_size": round(max_size, 1),
             })
@@ -115,7 +120,7 @@ async def get_text_blocks(file: UploadFile = File(...), page_num: int = Form(...
     return {"blocks": blocks}
 
 
-# 3. REPLACE / EDIT EXISTING TEXT BLOCK (Redacts old bbox cleanly & writes new text)
+# 3. REPLACE / EDIT EXISTING TEXT BLOCK
 @app.post("/api/replace-text")
 async def replace_text(
     file: UploadFile = File(...),
@@ -148,16 +153,62 @@ async def replace_text(
     doc.save(buf, garbage=4, deflate=True)
     doc.close()
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=text_edited.pdf"})
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=text_edited.pdf"},
+    )
 
 
-# 4. SKEW / STRAIGHTEN / ROTATE PAGES
+# 4. OCR ON A PAGE (For non-selectable / scanned PDFs)
+@app.post("/api/ocr-page")
+async def ocr_page(
+    file: UploadFile = File(...),
+    page_num: int = Form(...),
+    dpi: int = Form(200),
+    lang: str = Form("eng"),
+):
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
+    if not (0 <= page_num < len(doc)):
+        raise HTTPException(status_code=400, detail="Invalid page number.")
+
+    page = doc[page_num]
+    rect = page.rect
+    pix = page.get_pixmap(dpi=dpi)
+    img = Image.open(io.BytesIO(pix.tobytes("png")))
+
+    full_text = pytesseract.image_to_string(img, lang=lang).strip()
+    ocr_data = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT)
+
+    scale_x = rect.width / img.width
+    scale_y = rect.height / img.height
+    boxes = []
+
+    for i in range(len(ocr_data["text"])):
+        word = (ocr_data["text"][i] or "").strip()
+        if not word:
+            continue
+        x0 = ocr_data["left"][i] * scale_x
+        y0 = ocr_data["top"][i] * scale_y
+        x1 = (ocr_data["left"][i] + ocr_data["width"][i]) * scale_x
+        y1 = (ocr_data["top"][i] + ocr_data["height"][i]) * scale_y
+        boxes.append({
+            "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+            "text": word,
+            "font_size": 12.0,
+        })
+
+    doc.close()
+    return {"text": full_text, "blocks": boxes}
+
+
+# 5. SKEW / STRAIGHTEN / ROTATE PAGES
 @app.post("/api/skew")
 async def skew_pages(
     file: UploadFile = File(...),
-    angle: float = Form(0.0),       # Arbitrary tilt angle in degrees (-45 to +45)
-    rotate_90: int = Form(0),       # 0, 90, 180, 270
-    page_range: str = Form("all"),  # "all" or e.g. "1,3-5"
+    angle: float = Form(0.0),
+    rotate_90: int = Form(0),
+    page_range: str = Form("all"),
 ):
     doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
     total = len(doc)
@@ -173,7 +224,6 @@ async def skew_pages(
         new_page = out_doc.new_page(width=rect.width, height=rect.height)
 
         if idx in targets and abs(angle) > 0.01:
-            # Render at crisp 200 DPI, rotate around center with white background, and embed
             pix = src_page.get_pixmap(dpi=200)
             img = Image.open(io.BytesIO(pix.tobytes("png")))
             rotated = img.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False, fillcolor=(255, 255, 255))
@@ -188,10 +238,14 @@ async def skew_pages(
     out_doc.close()
     doc.close()
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=deskewed.pdf"})
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=deskewed.pdf"},
+    )
 
 
-# 5. MERGE PDFS
+# 6. MERGE PDFS
 @app.post("/api/merge")
 async def merge_pdfs(files: List[UploadFile] = File(...)):
     if len(files) < 2:
@@ -204,14 +258,18 @@ async def merge_pdfs(files: List[UploadFile] = File(...)):
     merged.save(buf, garbage=4, deflate=True)
     merged.close()
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=merged.pdf"})
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=merged.pdf"},
+    )
 
 
-# 6. SPLIT PDF (Extract range OR burst all pages into ZIP)
+# 7. SPLIT PDF
 @app.post("/api/split")
 async def split_pdf(
     file: UploadFile = File(...),
-    mode: str = Form("range"),  # "range" or "all_zip"
+    mode: str = Form("range"),
     ranges: str = Form("1"),
 ):
     doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
@@ -229,7 +287,11 @@ async def split_pdf(
                 zf.writestr(f"page_{i + 1}.pdf", p_buf.getvalue())
         doc.close()
         zip_buf.seek(0)
-        return StreamingResponse(zip_buf, media_type="application/zip", headers={"Content-Disposition": "attachment; filename=split_pages.zip"})
+        return StreamingResponse(
+            zip_buf,
+            media_type="application/zip",
+            headers={"Content-Disposition": "attachment; filename=split_pages.zip"},
+        )
 
     selected = parse_page_ranges(ranges, total)
     if not selected:
@@ -242,10 +304,14 @@ async def split_pdf(
     extracted.close()
     doc.close()
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=extracted.pdf"})
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=extracted.pdf"},
+    )
 
 
-# 7. PDF TO IMAGES (ZIP)
+# 8. PDF TO IMAGES (ZIP)
 @app.post("/api/convert/pdf-to-images")
 async def pdf_to_images(file: UploadFile = File(...), dpi: int = Form(150), fmt: str = Form("png")):
     doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
@@ -257,10 +323,14 @@ async def pdf_to_images(file: UploadFile = File(...), dpi: int = Form(150), fmt:
             zf.writestr(f"page_{i + 1}.{ext}", pix.tobytes(ext))
     doc.close()
     zip_buf.seek(0)
-    return StreamingResponse(zip_buf, media_type="application/zip", headers={"Content-Disposition": f"attachment; filename=pages_{ext}.zip"})
+    return StreamingResponse(
+        zip_buf,
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename=pages_{ext}.zip"},
+    )
 
 
-# 8. IMAGES TO PDF
+# 9. IMAGES TO PDF
 @app.post("/api/convert/images-to-pdf")
 async def images_to_pdf(files: List[UploadFile] = File(...)):
     if not files:
@@ -278,10 +348,14 @@ async def images_to_pdf(files: List[UploadFile] = File(...)):
     out_doc.save(buf, garbage=4, deflate=True)
     out_doc.close()
     buf.seek(0)
-    return StreamingResponse(buf, media_type="application/pdf", headers={"Content-Disposition": "attachment; filename=images_combined.pdf"})
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=images_combined.pdf"},
+    )
 
 
-# 9. PDF TO DOCX
+# 10. PDF TO DOCX
 @app.post("/api/convert/pdf-to-docx")
 async def pdf_to_docx(file: UploadFile = File(...)):
     pdf_bytes = await read_bytes(file)
@@ -302,7 +376,7 @@ async def pdf_to_docx(file: UploadFile = File(...)):
     )
 
 
-# 10. DOCX TO PDF
+# 11. DOCX TO PDF
 @app.post("/api/convert/docx-to-pdf")
 async def docx_to_pdf(file: UploadFile = File(...)):
     docx_bytes = await read_bytes(file)
