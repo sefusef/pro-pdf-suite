@@ -1,20 +1,22 @@
-import asyncio
-from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 import io
 import os
+import subprocess
 import tempfile
 import zipfile
-from typing import List
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException
+from concurrent.futures import ThreadPoolExecutor
+from typing import List, Tuple
+
+from fastapi import FastAPI, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from google import genai
+from google.genai import types
+from PIL import Image
+from pydantic import BaseModel, Field
 import pymupdf
 from pdf2docx import Converter
-from PIL import Image
-import pytesseract
 
-app = FastAPI(title="ProPDF Studio Engine", version="2.2.0")
+app = FastAPI(title="ProPDF Studio Engine", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,30 +27,38 @@ app.add_middleware(
 )
 
 MAX_FILE_SIZE = 40 * 1024 * 1024  # 40 MB
-CHUNK_SIZE = 1024 * 1024  # 1 MB
-THREAD_POOL = ThreadPoolExecutor(max_workers=4)
+MAX_GEMINI_OCR_PAGES = 5          # Hard cap: max 5 scanned pages per Gemini OCR batch
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
-@app.on_event("shutdown")
-def shutdown_executor():
-    THREAD_POOL.shutdown(wait=False, cancel_futures=True)
+class OcrBlock(BaseModel):
+    text: str = Field(description="Recognized line or cell text")
+    box_2d: List[float] = Field(
+        description="Bounding box [ymin, xmin, ymax, xmax] normalized 0-1000"
+    )
+    font_size: float = Field(default=11.0, description="Estimated font size in points")
+
+
+class OcrPageResult(BaseModel):
+    full_text: str = Field(description="Reading-order text preserving tables and paragraphs")
+    blocks: List[OcrBlock] = Field(default_factory=list)
+
+
+def get_gemini_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="GEMINI_API_KEY environment variable is not set on the server.",
+        )
+    return genai.Client(api_key=api_key)
 
 
 async def read_bytes(file: UploadFile) -> bytes:
-    chunks = bytearray()
-    while True:
-        chunk = await file.read(CHUNK_SIZE)
-        if not chunk:
-            break
-        chunks.extend(chunk)
-        if len(chunks) > MAX_FILE_SIZE:
-            raise HTTPException(status_code=413, detail="File exceeds 40MB limit.")
-    return bytes(chunks)
-
-
-def run_cpu(fn, *args):
-    loop = asyncio.get_running_loop()
-    return loop.run_in_executor(THREAD_POOL, fn, *args)
+    data = await file.read()
+    if len(data) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File exceeds 40MB limit.")
+    return data
 
 
 def hex_to_rgb(hex_str: str):
@@ -77,272 +87,161 @@ def parse_page_ranges(range_str: str, total_pages: int) -> List[int]:
     return sorted(pages)
 
 
-def pixmap_to_pil(pix: pymupdf.Pixmap) -> Image.Image:
-    if pix.alpha:
-        return Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
-    if pix.n >= 3:
-        return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-    return Image.frombytes("L", (pix.width, pix.height), pix.samples)
+def is_page_unselectable(page: pymupdf.Page) -> bool:
+    """Returns True if the page lacks selectable digital text (scanned/image-only)."""
+    raw_text = page.get_text("text").strip()
+    alnum_count = sum(1 for c in raw_text if c.isalnum())
+    return alnum_count < 15
 
 
-def _add_text_sync(
-    pdf_bytes: bytes,
-    page_num: int,
-    text: str,
-    x: float,
-    y: float,
-    font_size: float,
-    color_hex: str,
-) -> bytes:
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        if not (0 <= page_num < len(doc)):
-            raise ValueError("Invalid page number.")
-        page = doc[page_num]
-        page.insert_text((x, y), text, fontsize=font_size, color=hex_to_rgb(color_hex), fontname="helv")
-        buf = io.BytesIO()
-        doc.save(buf, garbage=1, deflate=True)
-        return buf.getvalue()
-
-
-def _get_text_blocks_sync(pdf_bytes: bytes, page_num: int) -> dict:
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        if not (0 <= page_num < len(doc)):
-            raise ValueError("Invalid page number.")
-        page = doc[page_num]
-        blocks = []
-        for b in page.get_text("dict")["blocks"]:
-            if b["type"] != 0:
-                continue
-            text_lines = []
-            max_size = 12.0
-            for line in b["lines"]:
-                line_str = "".join(span["text"] for span in line["spans"])
-                text_lines.append(line_str)
-                for span in line["spans"]:
-                    if span["size"] > max_size:
-                        max_size = span["size"]
-            full_text = "\n".join(text_lines).strip()
-            if full_text:
-                blocks.append({
-                    "bbox": list(b["bbox"]),
-                    "text": full_text,
-                    "font_size": round(max_size, 1),
-                })
-        return {"blocks": blocks}
-
-
-def _replace_text_sync(
-    pdf_bytes: bytes,
-    page_num: int,
-    x0: float,
-    y0: float,
-    x1: float,
-    y1: float,
-    new_text: str,
-    font_size: float,
-    color_hex: str,
-) -> bytes:
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        if not (0 <= page_num < len(doc)):
-            raise ValueError("Invalid page number.")
-        page = doc[page_num]
-        rect = pymupdf.Rect(x0, y0, x1, y1)
-        page.add_redact_annot(rect, fill=(1, 1, 1))
-        page.apply_redactions()
-        if new_text.strip():
-            page.insert_textbox(
-                rect,
-                new_text,
-                fontsize=font_size,
-                color=hex_to_rgb(color_hex),
-                fontname="helv",
-                align=pymupdf.TEXT_ALIGN_LEFT,
-            )
-        buf = io.BytesIO()
-        doc.save(buf, garbage=1, deflate=True)
-        return buf.getvalue()
-
-
-def _ocr_page_sync(pdf_bytes: bytes, page_num: int, dpi: int, lang: str) -> dict:
-    effective_dpi = 300 if (lang == "ara" and dpi == 200) else dpi
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        if not (0 <= page_num < len(doc)):
-            raise ValueError("Invalid page number.")
-        page = doc[page_num]
-        rect = page.rect
-        pix = page.get_pixmap(dpi=effective_dpi)
-        img = pixmap_to_pil(pix)
-
-        ocr_data = pytesseract.image_to_data(
-            img,
-            lang=lang,
-            config="--psm 6",
-            output_type=pytesseract.Output.DICT,
-        )
-
-        scale_x = rect.width / img.width
-        scale_y = rect.height / img.height
-        boxes = []
-        lines_map = defaultdict(list)
-
-        for i, raw_word in enumerate(ocr_data["text"]):
-            word = (raw_word or "").strip()
-            if not word:
-                continue
-            left = ocr_data["left"][i]
-            top = ocr_data["top"][i]
-            width = ocr_data["width"][i]
-            height = ocr_data["height"][i]
-            boxes.append({
-                "bbox": [
-                    round(left * scale_x, 2),
-                    round(top * scale_y, 2),
-                    round((left + width) * scale_x, 2),
-                    round((top + height) * scale_y, 2),
-                ],
-                "text": word,
-                "font_size": 12.0,
+def extract_native_blocks(page: pymupdf.Page) -> List[dict]:
+    blocks = []
+    for b in page.get_text("dict")["blocks"]:
+        if b["type"] != 0:
+            continue
+        text_lines = []
+        max_size = 12.0
+        for line in b["lines"]:
+            line_str = "".join(span["text"] for span in line["spans"])
+            text_lines.append(line_str)
+            for span in line["spans"]:
+                if span["size"] > max_size:
+                    max_size = span["size"]
+        full_text = "\n".join(text_lines).strip()
+        if full_text:
+            blocks.append({
+                "bbox": list(b["bbox"]),
+                "text": full_text,
+                "font_size": round(max_size, 1),
             })
-            line_key = (
-                ocr_data["block_num"][i],
-                ocr_data["par_num"][i],
-                ocr_data["line_num"][i],
-            )
-            lines_map[line_key].append((left, word))
-
-        ordered_lines = []
-        for _, words_in_line in lines_map.items():
-            words_in_line.sort(key=lambda item: item[0])
-            line_words = [w for _, w in words_in_line]
-            if lang == "ara":
-                line_words.reverse()
-            ordered_lines.append(" ".join(line_words))
-
-        return {"text": "\n".join(ordered_lines).strip(), "blocks": boxes}
+    return blocks
 
 
-def _skew_pages_sync(pdf_bytes: bytes, angle: float, rotate_90: int, page_range: str) -> bytes:
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        total = len(doc)
-        targets = (
-            set(range(total))
-            if page_range.strip().lower() == "all"
-            else set(parse_page_ranges(page_range, total))
+def gemini_ocr_image_bytes(
+    img_bytes: bytes,
+    page_width: float,
+    page_height: float,
+    lang: str = "auto",
+) -> Tuple[str, List[dict]]:
+    """Calls Gemini 3.5 Flash-Lite to extract structured text blocks with coordinates."""
+    client = get_gemini_client()
+
+    prompt = (
+        f"Extract all text from this scanned document page (language hint: {lang}). "
+        "Preserve table cells, columns, numbers, and reading order accurately. "
+        "Ignore photos/logos/non-text graphics, only extract readable text. "
+        "For each text line or table cell, return its exact text, estimated font_size in pt, "
+        "and box_2d as [ymin, xmin, ymax, xmax] normalized from 0 to 1000."
+    )
+
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=[
+            types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            response_json_schema=OcrPageResult.model_json_schema(),
+            temperature=0.0,
+            thinking_config=types.ThinkingConfig(
+                thinking_level=types.ThinkingLevel.MINIMAL
+            ),
+        ),
+    )
+
+    parsed = OcrPageResult.model_validate_json(response.text)
+    mapped_blocks = []
+
+    for blk in parsed.blocks:
+        txt = blk.text.strip()
+        if not txt or len(blk.box_2d) != 4:
+            continue
+        ymin, xmin, ymax, xmax = blk.box_2d
+        x0 = max(0.0, (xmin / 1000.0) * page_width)
+        y0 = max(0.0, (ymin / 1000.0) * page_height)
+        x1 = min(page_width, (xmax / 1000.0) * page_width)
+        y1 = min(page_height, (ymax / 1000.0) * page_height)
+        if x1 > x0 and y1 > y0:
+            mapped_blocks.append({
+                "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                "text": txt,
+                "font_size": round(max(6.0, min(blk.font_size or 11.0, 48.0)), 1),
+            })
+
+    return parsed.full_text.strip(), mapped_blocks
+
+
+def embed_invisible_ocr_layer(page: pymupdf.Page, blocks: List[dict]) -> None:
+    """Embeds searchable invisible text (render_mode=3) over scanned images/tables
+    so images, table borders, and layout remain 100% intact for editing & DOCX conversion."""
+    for blk in blocks:
+        x0, y0, x1, y1 = blk["bbox"]
+        rect = pymupdf.Rect(x0, y0, x1, y1)
+        fsize = blk.get("font_size", 11.0)
+        # Fit font size if box height is tight
+        box_h = max(6.0, y1 - y0)
+        fitted_size = min(fsize, box_h * 0.85)
+        page.insert_textbox(
+            rect,
+            blk["text"],
+            fontsize=max(5.0, fitted_size),
+            fontname="helv",
+            render_mode=3,  # Invisible PDF text: preserves underlying scan image & table lines
         )
 
-        with pymupdf.open() as out_doc:
-            for idx in range(total):
-                src_page = doc[idx]
-                if rotate_90 in (90, 180, 270) and idx in targets:
-                    src_page.set_rotation((src_page.rotation + rotate_90) % 360)
 
-                rect = src_page.rect
-                new_page = out_doc.new_page(width=rect.width, height=rect.height)
+def auto_ocr_document(
+    doc: pymupdf.Document,
+    target_indices: List[int] | None = None,
+    lang: str = "auto",
+    dpi: int = 180,
+) -> dict:
+    """Automatically detects unselectable pages and runs Gemini OCR on up to 5 scanned pages."""
+    indices = target_indices if target_indices is not None else list(range(len(doc)))
+    scanned_indices = [i for i in indices if is_page_unselectable(doc[i])]
 
-                if idx in targets and abs(angle) > 0.01:
-                    pix = src_page.get_pixmap(dpi=200)
-                    img = pixmap_to_pil(pix)
-                    rotated = img.rotate(
-                        -angle,
-                        resample=Image.Resampling.BICUBIC,
-                        expand=False,
-                        fillcolor=(255, 255, 255) if img.mode == "RGB" else None,
-                    )
-                    img_buf = io.BytesIO()
-                    rotated.save(img_buf, format="JPEG", quality=92)
-                    new_page.insert_image(rect, stream=img_buf.getvalue())
-                else:
-                    new_page.show_pdf_page(rect, doc, idx)
+    pages_to_ocr = scanned_indices[:MAX_GEMINI_OCR_PAGES]
+    skipped_scanned = max(0, len(scanned_indices) - len(pages_to_ocr))
 
-            buf = io.BytesIO()
-            out_doc.save(buf, garbage=1, deflate=True)
-            return buf.getvalue()
+    if not pages_to_ocr:
+        return {
+            "ocr_ran": False,
+            "ocr_pages": [],
+            "skipped_scanned_pages": 0,
+            "extracted_text": "",
+        }
 
+    # Render target scanned pages to PNG bytes first (PyMuPDF objects are single-threaded)
+    render_jobs = []
+    for idx in pages_to_ocr:
+        page = doc[idx]
+        pix = page.get_pixmap(dpi=dpi)
+        render_jobs.append((idx, pix.tobytes("png"), page.rect.width, page.rect.height))
 
-def _merge_pdfs_sync(file_bytes_list: List[bytes]) -> bytes:
-    with pymupdf.open() as merged:
-        for data in file_bytes_list:
-            with pymupdf.open(stream=data, filetype="pdf") as src:
-                merged.insert_pdf(src)
-        buf = io.BytesIO()
-        merged.save(buf, garbage=1, deflate=True)
-        return buf.getvalue()
+    def worker(job):
+        idx, img_bytes, w, h = job
+        full_txt, blocks = gemini_ocr_image_bytes(img_bytes, w, h, lang=lang)
+        return idx, full_txt, blocks
 
+    page_texts = []
+    with ThreadPoolExecutor(max_workers=min(5, len(render_jobs))) as pool:
+        for idx, full_txt, blocks in pool.map(worker, render_jobs):
+            embed_invisible_ocr_layer(doc[idx], blocks)
+            if full_txt:
+                page_texts.append(f"--- Page {idx + 1} ---\n{full_txt}")
 
-def _split_pdf_sync(pdf_bytes: bytes, mode: str, ranges: str) -> tuple[bytes, str, str]:
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        total = len(doc)
-
-        if mode == "all_zip":
-            zip_buf = io.BytesIO()
-            with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_STORED) as zf:
-                for i in range(total):
-                    with pymupdf.open() as single:
-                        single.insert_pdf(doc, from_page=i, to_page=i)
-                        zf.writestr(f"page_{i + 1}.pdf", single.tobytes())
-            return zip_buf.getvalue(), "application/zip", "attachment; filename=split_pages.zip"
-
-        selected = parse_page_ranges(ranges, total)
-        if not selected:
-            raise ValueError("No valid pages matched that range.")
-        with pymupdf.open() as extracted:
-            for idx in selected:
-                extracted.insert_pdf(doc, from_page=idx, to_page=idx)
-            buf = io.BytesIO()
-            extracted.save(buf, garbage=1, deflate=True)
-            return buf.getvalue(), "application/pdf", "attachment; filename=extracted.pdf"
-
-
-def _pdf_to_images_sync(pdf_bytes: bytes, dpi: int, fmt: str) -> bytes:
-    ext = "jpg" if fmt.lower() in ("jpg", "jpeg") else "png"
-    zip_compression = zipfile.ZIP_STORED if ext == "jpg" else zipfile.ZIP_DEFLATED
-    zip_buf = io.BytesIO()
-    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
-        with zipfile.ZipFile(zip_buf, "w", zip_compression) as zf:
-            for i, page in enumerate(doc):
-                pix = page.get_pixmap(dpi=dpi)
-                zf.writestr(f"page_{i + 1}.{ext}", pix.tobytes(ext))
-    return zip_buf.getvalue()
-
-
-def _images_to_pdf_sync(images_data: List[bytes]) -> bytes:
-    with pymupdf.open() as out_doc:
-        for img_bytes in images_data:
-            with Image.open(io.BytesIO(img_bytes)) as img:
-                rgb_img = img.convert("RGB")
-                w, h = rgb_img.size
-                clean_buf = io.BytesIO()
-                rgb_img.save(clean_buf, format="JPEG", quality=92)
-                page = out_doc.new_page(width=w, height=h)
-                page.insert_image(pymupdf.Rect(0, 0, w, h), stream=clean_buf.getvalue())
-        buf = io.BytesIO()
-        out_doc.save(buf, garbage=1, deflate=True)
-        return buf.getvalue()
-
-
-def _pdf_to_docx_sync(pdf_bytes: bytes) -> bytes:
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pdf_path = os.path.join(tmpdir, "input.pdf")
-        docx_path = os.path.join(tmpdir, "output.docx")
-        with open(pdf_path, "wb") as f:
-            f.write(pdf_bytes)
-        cv = Converter(pdf_path)
-        try:
-            cv.convert(docx_path)
-        finally:
-            cv.close()
-        with open(docx_path, "rb") as f:
-            return f.read()
-
-
-@app.get("/")
-def root():
-    return {"status": "ok"}
+    return {
+        "ocr_ran": True,
+        "ocr_pages": [i + 1 for i in pages_to_ocr],
+        "skipped_scanned_pages": skipped_scanned,
+        "extracted_text": "\n\n".join(page_texts),
+    }
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    return {"status": "ok", "ocr_model": GEMINI_MODEL, "max_ocr_pages": MAX_GEMINI_OCR_PAGES}
 
 
 # 1. ADD NEW TEXT
@@ -356,29 +255,53 @@ async def add_text(
     font_size: float = Form(14.0),
     color_hex: str = Form("#000000"),
 ):
-    pdf_bytes = await read_bytes(file)
-    try:
-        out_bytes = await run_cpu(_add_text_sync, pdf_bytes, page_num, text, x, y, font_size, color_hex)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
+    if not (0 <= page_num < len(doc)):
+        raise HTTPException(status_code=400, detail="Invalid page number.")
+    page = doc[page_num]
+    page.insert_text((x, y), text, fontsize=font_size, color=hex_to_rgb(color_hex), fontname="helv")
+    buf = io.BytesIO()
+    doc.save(buf, garbage=4, deflate=True)
+    doc.close()
+    buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(out_bytes),
+        buf,
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=edited.pdf"},
     )
 
 
-# 2. INSPECT TEXT BLOCKS ON A PAGE
+# 2. INSPECT / AUTO-PREPARE EDITABLE TEXT BLOCKS ON A PAGE
 @app.post("/api/get-text-blocks")
-async def get_text_blocks(file: UploadFile = File(...), page_num: int = Form(...)):
+async def get_text_blocks(
+    file: UploadFile = File(...),
+    page_num: int = Form(...),
+    lang: str = Form("auto"),
+):
     pdf_bytes = await read_bytes(file)
-    try:
-        return await run_cpu(_get_text_blocks_sync, pdf_bytes, page_num)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    if not (0 <= page_num < len(doc)):
+        doc.close()
+        raise HTTPException(status_code=400, detail="Invalid page number.")
+
+    page = doc[page_num]
+    ocr_meta = {"ocr_ran": False, "ocr_pages": [], "skipped_scanned_pages": 0, "extracted_text": ""}
+
+    # Automatically run Gemini OCR only if this page is scanned/unselectable
+    if is_page_unselectable(page):
+        ocr_meta = auto_ocr_document(doc, target_indices=[page_num], lang=lang, dpi=200)
+
+    blocks = extract_native_blocks(page)
+    doc.close()
+
+    return {
+        "blocks": blocks,
+        "ocr_ran": ocr_meta["ocr_ran"],
+        "extracted_text": ocr_meta["extracted_text"],
+    }
 
 
-# 3. REPLACE / EDIT EXISTING TEXT BLOCK
+# 3. REPLACE / EDIT EXISTING TEXT BLOCK (Works seamlessly on both native & Gemini-OCR'd blocks)
 @app.post("/api/replace-text")
 async def replace_text(
     file: UploadFile = File(...),
@@ -391,44 +314,58 @@ async def replace_text(
     font_size: float = Form(12.0),
     color_hex: str = Form("#000000"),
 ):
-    pdf_bytes = await read_bytes(file)
-    try:
-        out_bytes = await run_cpu(
-            _replace_text_sync,
-            pdf_bytes,
-            page_num,
-            x0,
-            y0,
-            x1,
-            y1,
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
+    if not (0 <= page_num < len(doc)):
+        raise HTTPException(status_code=400, detail="Invalid page number.")
+    page = doc[page_num]
+    rect = pymupdf.Rect(x0, y0, x1, y1)
+
+    # Redact only the text inside rect without destroying surrounding images/drawings
+    page.add_redact_annot(rect, fill=(1, 1, 1))
+    page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+
+    if new_text.strip():
+        page.insert_textbox(
+            rect,
             new_text,
-            font_size,
-            color_hex,
+            fontsize=font_size,
+            color=hex_to_rgb(color_hex),
+            fontname="helv",
+            align=pymupdf.TEXT_ALIGN_LEFT,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    buf = io.BytesIO()
+    doc.save(buf, garbage=4, deflate=True)
+    doc.close()
+    buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(out_bytes),
+        buf,
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=text_edited.pdf"},
     )
 
 
-# 4. OCR ON A PAGE (For non-selectable / scanned PDFs)
-@app.post("/api/ocr-page")
-async def ocr_page(
+# 4. MULTI-PAGE AUTO-OCR ENDPOINT (Up to 5 scanned pages per call, preserves images & tables)
+@app.post("/api/auto-ocr-pdf")
+async def auto_ocr_pdf(
     file: UploadFile = File(...),
-    page_num: int = Form(...),
-    dpi: int = Form(200),
-    lang: str = Form("eng"),
+    lang: str = Form("auto"),
 ):
-    pdf_bytes = await read_bytes(file)
-    try:
-        return await run_cpu(_ocr_page_sync, pdf_bytes, page_num, dpi, lang)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except pytesseract.TesseractError as exc:
-        raise HTTPException(status_code=500, detail=f"Tesseract OCR error ({lang}): {exc}")
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
+    meta = auto_ocr_document(doc, lang=lang, dpi=180)
+    buf = io.BytesIO()
+    doc.save(buf, garbage=4, deflate=True)
+    doc.close()
+    buf.seek(0)
+    return StreamingResponse(
+        buf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": "attachment; filename=ocr_ready.pdf",
+            "X-OCR-Ran": str(meta["ocr_ran"]).lower(),
+            "X-OCR-Pages": ",".join(map(str, meta["ocr_pages"])),
+            "X-OCR-Skipped": str(meta["skipped_scanned_pages"]),
+        },
+    )
 
 
 # 5. SKEW / STRAIGHTEN / ROTATE PAGES
@@ -439,10 +376,36 @@ async def skew_pages(
     rotate_90: int = Form(0),
     page_range: str = Form("all"),
 ):
-    pdf_bytes = await read_bytes(file)
-    out_bytes = await run_cpu(_skew_pages_sync, pdf_bytes, angle, rotate_90, page_range)
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
+    total = len(doc)
+    targets = list(range(total)) if page_range.strip().lower() == "all" else parse_page_ranges(page_range, total)
+
+    out_doc = pymupdf.open()
+    for idx in range(total):
+        src_page = doc[idx]
+        if rotate_90 in (90, 180, 270) and idx in targets:
+            src_page.set_rotation((src_page.rotation + rotate_90) % 360)
+
+        rect = src_page.rect
+        new_page = out_doc.new_page(width=rect.width, height=rect.height)
+
+        if idx in targets and abs(angle) > 0.01:
+            pix = src_page.get_pixmap(dpi=200)
+            img = Image.open(io.BytesIO(pix.tobytes("png")))
+            rotated = img.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False, fillcolor=(255, 255, 255))
+            img_buf = io.BytesIO()
+            rotated.save(img_buf, format="PNG")
+            new_page.insert_image(rect, stream=img_buf.getvalue())
+        else:
+            new_page.show_pdf_page(rect, doc, idx)
+
+    buf = io.BytesIO()
+    out_doc.save(buf, garbage=4, deflate=True)
+    out_doc.close()
+    doc.close()
+    buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(out_bytes),
+        buf,
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=deskewed.pdf"},
     )
@@ -453,10 +416,16 @@ async def skew_pages(
 async def merge_pdfs(files: List[UploadFile] = File(...)):
     if len(files) < 2:
         raise HTTPException(status_code=400, detail="Upload at least 2 PDFs.")
-    file_bytes_list = [await read_bytes(f) for f in files]
-    out_bytes = await run_cpu(_merge_pdfs_sync, file_bytes_list)
+    merged = pymupdf.open()
+    for f in files:
+        with pymupdf.open(stream=await read_bytes(f), filetype="pdf") as src:
+            merged.insert_pdf(src)
+    buf = io.BytesIO()
+    merged.save(buf, garbage=4, deflate=True)
+    merged.close()
+    buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(out_bytes),
+        buf,
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=merged.pdf"},
     )
@@ -469,26 +438,59 @@ async def split_pdf(
     mode: str = Form("range"),
     ranges: str = Form("1"),
 ):
-    pdf_bytes = await read_bytes(file)
-    try:
-        out_bytes, media_type, disposition = await run_cpu(_split_pdf_sync, pdf_bytes, mode, ranges)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
+    total = len(doc)
+
+    if mode == "all_zip":
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+            for i in range(total):
+                single = pymupdf.open()
+                single.insert_pdf(doc, from_page=i, to_page=i)
+                p_buf = io.BytesIO()
+                single.save(p_buf)
+                single.close()
+                zf.writestr(f"page_{i + 1}.pdf", p_buf.getvalue())
+        doc.close()
+        zip_buf.seek(0)
+        return StreamingResponse(
+            zip_buf,
+            media_type="application/zip",
+            headers={"Content-Disposition": "attachment; filename=split_pages.zip"},
+        )
+
+    selected = parse_page_ranges(ranges, total)
+    if not selected:
+        raise HTTPException(status_code=400, detail="No valid pages matched that range.")
+    extracted = pymupdf.open()
+    for idx in selected:
+        extracted.insert_pdf(doc, from_page=idx, to_page=idx)
+    buf = io.BytesIO()
+    extracted.save(buf, garbage=4, deflate=True)
+    extracted.close()
+    doc.close()
+    buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(out_bytes),
-        media_type=media_type,
-        headers={"Content-Disposition": disposition},
+        buf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": "attachment; filename=extracted.pdf"},
     )
 
 
 # 8. PDF TO IMAGES (ZIP)
 @app.post("/api/convert/pdf-to-images")
 async def pdf_to_images(file: UploadFile = File(...), dpi: int = Form(150), fmt: str = Form("png")):
-    pdf_bytes = await read_bytes(file)
+    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
     ext = "jpg" if fmt.lower() in ("jpg", "jpeg") else "png"
-    zip_bytes = await run_cpu(_pdf_to_images_sync, pdf_bytes, dpi, fmt)
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for i, page in enumerate(doc):
+            pix = page.get_pixmap(dpi=dpi)
+            zf.writestr(f"page_{i + 1}.{ext}", pix.tobytes(ext))
+    doc.close()
+    zip_buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(zip_bytes),
+        zip_buf,
         media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename=pages_{ext}.zip"},
     )
@@ -499,24 +501,58 @@ async def pdf_to_images(file: UploadFile = File(...), dpi: int = Form(150), fmt:
 async def images_to_pdf(files: List[UploadFile] = File(...)):
     if not files:
         raise HTTPException(status_code=400, detail="Upload at least one image.")
-    images_data = [await read_bytes(f) for f in files]
-    out_bytes = await run_cpu(_images_to_pdf_sync, images_data)
+    out_doc = pymupdf.open()
+    for f in files:
+        img_bytes = await read_bytes(f)
+        img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        w, h = img.size
+        clean_buf = io.BytesIO()
+        img.save(clean_buf, format="JPEG", quality=92)
+        page = out_doc.new_page(width=w, height=h)
+        page.insert_image(pymupdf.Rect(0, 0, w, h), stream=clean_buf.getvalue())
+    buf = io.BytesIO()
+    out_doc.save(buf, garbage=4, deflate=True)
+    out_doc.close()
+    buf.seek(0)
     return StreamingResponse(
-        io.BytesIO(out_bytes),
+        buf,
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=images_combined.pdf"},
     )
 
 
-# 10. PDF TO DOCX
+# 10. PDF TO DOCX (Auto-detects scanned pages -> Gemini OCR up to 5 pages -> Preserves tables & images)
 @app.post("/api/convert/pdf-to-docx")
-async def pdf_to_docx(file: UploadFile = File(...)):
+async def pdf_to_docx(
+    file: UploadFile = File(...),
+    lang: str = Form("auto"),
+):
     pdf_bytes = await read_bytes(file)
-    docx_bytes = await run_cpu(_pdf_to_docx_sync, pdf_bytes)
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    meta = auto_ocr_document(doc, lang=lang, dpi=180)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        pdf_path = os.path.join(tmpdir, "prepared.pdf")
+        docx_path = os.path.join(tmpdir, "output.docx")
+        doc.save(pdf_path, garbage=4, deflate=True)
+        doc.close()
+
+        cv = Converter(pdf_path)
+        cv.convert(docx_path)
+        cv.close()
+
+        with open(docx_path, "rb") as f:
+            docx_bytes = f.read()
+
     return StreamingResponse(
         io.BytesIO(docx_bytes),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": "attachment; filename=converted.docx"},
+        headers={
+            "Content-Disposition": "attachment; filename=converted.docx",
+            "X-OCR-Ran": str(meta["ocr_ran"]).lower(),
+            "X-OCR-Pages": ",".join(map(str, meta["ocr_pages"])),
+            "X-OCR-Skipped": str(meta["skipped_scanned_pages"]),
+        },
     )
 
 
@@ -529,32 +565,17 @@ async def docx_to_pdf(file: UploadFile = File(...)):
         pdf_path = os.path.join(tmpdir, "input.pdf")
         with open(docx_path, "wb") as f:
             f.write(docx_bytes)
-        proc = await asyncio.create_subprocess_exec(
-            "libreoffice",
-            "--headless",
-            "--convert-to",
-            "pdf",
-            "--outdir",
-            tmpdir,
-            docx_path,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+        subprocess.run(
+            ["libreoffice", "--headless", "--convert-to", "pdf", "--outdir", tmpdir, docx_path],
+            check=True,
+            timeout=60,
         )
-        try:
-            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.communicate()
-            raise HTTPException(status_code=504, detail="DOCX conversion timed out.")
-        if proc.returncode != 0 or not os.path.exists(pdf_path):
-            raise HTTPException(
-                status_code=500,
-                detail=f"DOCX conversion failed: {stderr.decode(errors='ignore').strip()}",
-            )
+        if not os.path.exists(pdf_path):
+            raise HTTPException(status_code=500, detail="DOCX conversion failed.")
         with open(pdf_path, "rb") as f:
-            converted_pdf = f.read()
+            pdf_bytes = f.read()
     return StreamingResponse(
-        io.BytesIO(converted_pdf),
+        io.BytesIO(pdf_bytes),
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=converted.pdf"},
     )
