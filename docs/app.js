@@ -11,6 +11,13 @@ let currentViewport = null;
 let activeTool = "add-text";
 let selectedBlock = null;
 
+// Caches & request controllers to avoid redundant work and race conditions
+let fileSignature = "";
+const textBlocksCache = new Map(); // key: `${fileSignature}:${pageNum}`
+const ocrCache = new Map();        // key: `${fileSignature}:${pageNum}:${lang}`
+let activeOverlayController = null;
+let activeRenderTask = null;
+
 const loader = document.getElementById("globalLoader");
 const loaderText = document.getElementById("loaderText");
 
@@ -28,8 +35,25 @@ function triggerDownload(blob, filename) {
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(url);
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function getFileSignature(file) {
+  return file ? `${file.name}:${file.size}:${file.lastModified}` : "";
+}
+
+function setActiveFile(file) {
+  const nextSig = getFileSignature(file);
+  if (nextSig !== fileSignature) {
+    fileSignature = nextSig;
+    textBlocksCache.clear();
+    ocrCache.clear();
+  }
+  currentFile = file;
+  syncSharedFileUI();
 }
 
 function syncSharedFileUI() {
@@ -46,12 +70,14 @@ function syncSharedFileUI() {
 
 function resolvePdfFile(inputEl) {
   if (inputEl && inputEl.files && inputEl.files[0]) {
-    currentFile = inputEl.files[0];
-    syncSharedFileUI();
+    setActiveFile(inputEl.files[0]);
     return currentFile;
   }
   return currentFile;
 }
+
+// Wake up backend in background as soon as the app loads
+fetch(`${API_BASE}/health`, { method: "GET", cache: "no-store" }).catch(() => {});
 
 // Top Navigation Tabs (keeps currentFile across all tabs)
 document.querySelectorAll(".tab").forEach((btn) => {
@@ -89,21 +115,71 @@ document.querySelectorAll(".pill").forEach((pill) => {
   });
 });
 
+function renderOverlayBoxes(blocks, { onSelect, statusPrefix }) {
+  const overlay = document.getElementById("textOverlayLayer");
+  const fragment = document.createDocumentFragment();
+  const scale = currentViewport.scale;
+
+  blocks.forEach((blk) => {
+    const [x0, y0, x1, y1] = blk.bbox;
+    const box = document.createElement("div");
+    box.className = "text-box-hit";
+    if (blk.text && statusPrefix === "ocr") {
+      box.title = blk.text;
+    }
+    box.style.left = `${x0 * scale}px`;
+    box.style.top = `${y0 * scale}px`;
+    box.style.width = `${Math.max(8, (x1 - x0) * scale)}px`;
+    box.style.height = `${Math.max(8, (y1 - y0) * scale)}px`;
+
+    box.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      overlay.querySelectorAll(".text-box-hit.selected").forEach((b) => b.classList.remove("selected"));
+      box.classList.add("selected");
+      selectedBlock = blk;
+      document.getElementById("editTextInput").value = blk.text;
+      document.getElementById("editFontSize").value = blk.font_size || 12;
+      document.getElementById("applyEditTextBtn").disabled = false;
+      if (onSelect) onSelect(blk);
+    });
+
+    fragment.appendChild(box);
+  });
+
+  overlay.innerHTML = "";
+  overlay.appendChild(fragment);
+}
+
 // Render PDF Page on Canvas
 async function renderPage(num) {
   if (!pdfDoc) return;
+
+  if (activeRenderTask) {
+    try {
+      activeRenderTask.cancel();
+    } catch {}
+  }
+
   const page = await pdfDoc.getPage(num);
   currentViewport = page.getViewport({ scale: currentScale });
 
   const canvas = document.getElementById("pdfCanvas");
   const ctx = canvas.getContext("2d");
-  canvas.width = currentViewport.width;
-  canvas.height = currentViewport.height;
+  canvas.width = Math.floor(currentViewport.width);
+  canvas.height = Math.floor(currentViewport.height);
 
   const skewAngle = activeTool === "skew" ? parseFloat(document.getElementById("skewSlider").value) : 0;
   canvas.style.transform = `rotate(${skewAngle}deg)`;
 
-  await page.render({ canvasContext: ctx, viewport: currentViewport }).promise;
+  activeRenderTask = page.render({ canvasContext: ctx, viewport: currentViewport });
+  try {
+    await activeRenderTask.promise;
+  } catch (err) {
+    if (err && err.name === "RenderingCancelledException") return;
+    throw err;
+  } finally {
+    activeRenderTask = null;
+  }
 
   document.getElementById("pageIndicator").textContent = `${num} / ${pdfDoc.numPages}`;
   document.getElementById("prevPage").disabled = num <= 1;
@@ -118,9 +194,23 @@ async function renderPage(num) {
 }
 
 async function loadPdfBlob(blob, filename = "edited.pdf") {
-  currentFile = new File([blob], filename, { type: "application/pdf" });
-  const buf = await blob.arrayBuffer();
-  pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
+  const nextFile =
+    blob instanceof File && blob.name === filename
+      ? blob
+      : new File([blob], filename, { type: "application/pdf" });
+  setActiveFile(nextFile);
+
+  // Copy bytes so pdf.js worker transfer cannot detach or mutate the original buffer
+  const rawBuf = await nextFile.arrayBuffer();
+  const workerData = new Uint8Array(rawBuf.slice(0));
+
+  if (pdfDoc) {
+    try {
+      await pdfDoc.destroy();
+    } catch {}
+  }
+
+  pdfDoc = await pdfjsLib.getDocument({ data: workerData }).promise;
   if (currentPage > pdfDoc.numPages) currentPage = pdfDoc.numPages;
   await renderPage(currentPage);
 }
@@ -147,13 +237,13 @@ document.getElementById("nextPage").addEventListener("click", () => {
 });
 document.getElementById("zoomInBtn").addEventListener("click", () => {
   if (pdfDoc) {
-    currentScale = Math.min(2.5, currentScale + 0.2);
+    currentScale = Math.min(2.5, Number((currentScale + 0.2).toFixed(2)));
     renderPage(currentPage);
   }
 });
 document.getElementById("zoomOutBtn").addEventListener("click", () => {
   if (pdfDoc) {
-    currentScale = Math.max(0.5, currentScale - 0.2);
+    currentScale = Math.max(0.5, Number((currentScale - 0.2).toFixed(2)));
     renderPage(currentPage);
   }
 });
@@ -190,7 +280,22 @@ document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
 
 // TOOL B: Fetch & Highlight Existing Text Blocks for Editing
 async function loadEditableTextBlocks() {
+  if (!currentFile || !currentViewport) return;
   const overlay = document.getElementById("textOverlayLayer");
+  const cacheKey = `${fileSignature}:${currentPage - 1}`;
+
+  if (textBlocksCache.has(cacheKey)) {
+    const cachedBlocks = textBlocksCache.get(cacheKey);
+    renderOverlayBoxes(cachedBlocks, { statusPrefix: "blocks" });
+    document.getElementById("statusBar").textContent =
+      `Found ${cachedBlocks.length} selectable text blocks (if 0, try OCR Scan).`;
+    return;
+  }
+
+  if (activeOverlayController) activeOverlayController.abort();
+  const controller = new AbortController();
+  activeOverlayController = controller;
+
   overlay.innerHTML = "";
   const fd = new FormData();
   fd.append("file", currentFile);
@@ -198,33 +303,24 @@ async function loadEditableTextBlocks() {
 
   showLoader("Detecting editable text blocks...");
   try {
-    const res = await fetch(`${API_BASE}/api/get-text-blocks`, { method: "POST", body: fd });
-    const data = await res.json();
-    data.blocks.forEach((blk) => {
-      const [x0, y0, x1, y1] = blk.bbox;
-      const box = document.createElement("div");
-      box.className = "text-box-hit";
-      box.style.left = `${x0 * currentViewport.scale}px`;
-      box.style.top = `${y0 * currentViewport.scale}px`;
-      box.style.width = `${Math.max(8, (x1 - x0) * currentViewport.scale)}px`;
-      box.style.height = `${Math.max(8, (y1 - y0) * currentViewport.scale)}px`;
-
-      box.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        document.querySelectorAll(".text-box-hit").forEach((b) => b.classList.remove("selected"));
-        box.classList.add("selected");
-        selectedBlock = blk;
-        document.getElementById("editTextInput").value = blk.text;
-        document.getElementById("editFontSize").value = blk.font_size;
-        document.getElementById("applyEditTextBtn").disabled = false;
-      });
-      overlay.appendChild(box);
+    const res = await fetch(`${API_BASE}/api/get-text-blocks`, {
+      method: "POST",
+      body: fd,
+      signal: controller.signal,
     });
+    if (!res.ok) throw new Error();
+    const data = await res.json();
+    const blocks = data.blocks || [];
+    textBlocksCache.set(cacheKey, blocks);
+
+    renderOverlayBoxes(blocks, { statusPrefix: "blocks" });
     document.getElementById("statusBar").textContent =
-      `Found ${data.blocks.length} selectable text blocks (if 0, try OCR Scan).`;
-  } catch {
+      `Found ${blocks.length} selectable text blocks (if 0, try OCR Scan).`;
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
     document.getElementById("statusBar").textContent = "Could not detect text blocks.";
   } finally {
+    if (activeOverlayController === controller) activeOverlayController = null;
     hideLoader();
   }
 }
@@ -261,50 +357,62 @@ document.getElementById("applyEditTextBtn").addEventListener("click", async () =
 // TOOL C: OCR Scan for Non-Selectable / Scanned PDFs
 document.getElementById("runOcrBtn").addEventListener("click", async () => {
   if (!currentFile || !currentViewport) return alert("Open a PDF first.");
-  const overlay = document.getElementById("textOverlayLayer");
-  overlay.innerHTML = "";
+  const lang = document.getElementById("ocrLangSelect").value;
+  const cacheKey = `${fileSignature}:${currentPage - 1}:${lang}`;
   selectedBlock = null;
+
+  if (ocrCache.has(cacheKey)) {
+    const cached = ocrCache.get(cacheKey);
+    document.getElementById("ocrResultText").value = cached.text || "(No text detected)";
+    renderOverlayBoxes(cached.blocks || [], {
+      statusPrefix: "ocr",
+      onSelect: (blk) => {
+        document.getElementById("statusBar").textContent =
+          `Selected "${blk.text}" — switch to Edit Text to replace it.`;
+      },
+    });
+    document.getElementById("statusBar").textContent =
+      `OCR complete (${(cached.blocks || []).length} words found).`;
+    return;
+  }
+
+  if (activeOverlayController) activeOverlayController.abort();
+  const controller = new AbortController();
+  activeOverlayController = controller;
+
+  document.getElementById("textOverlayLayer").innerHTML = "";
 
   const fd = new FormData();
   fd.append("file", currentFile);
   fd.append("page_num", currentPage - 1);
-  fd.append("lang", document.getElementById("ocrLangSelect").value);
+  fd.append("lang", lang);
 
   showLoader("Running Tesseract OCR on scanned page...");
   try {
-    const res = await fetch(`${API_BASE}/api/ocr-page`, { method: "POST", body: fd });
+    const res = await fetch(`${API_BASE}/api/ocr-page`, {
+      method: "POST",
+      body: fd,
+      signal: controller.signal,
+    });
     if (!res.ok) throw new Error();
     const data = await res.json();
+    const blocks = data.blocks || [];
+    ocrCache.set(cacheKey, { text: data.text, blocks });
+
     document.getElementById("ocrResultText").value = data.text || "(No text detected)";
-
-    (data.blocks || []).forEach((blk) => {
-      const [x0, y0, x1, y1] = blk.bbox;
-      const box = document.createElement("div");
-      box.className = "text-box-hit";
-      box.title = blk.text;
-      box.style.left = `${x0 * currentViewport.scale}px`;
-      box.style.top = `${y0 * currentViewport.scale}px`;
-      box.style.width = `${Math.max(8, (x1 - x0) * currentViewport.scale)}px`;
-      box.style.height = `${Math.max(8, (y1 - y0) * currentViewport.scale)}px`;
-
-      box.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        document.querySelectorAll(".text-box-hit").forEach((b) => b.classList.remove("selected"));
-        box.classList.add("selected");
-        selectedBlock = blk;
-        document.getElementById("editTextInput").value = blk.text;
-        document.getElementById("editFontSize").value = blk.font_size || 12;
-        document.getElementById("applyEditTextBtn").disabled = false;
+    renderOverlayBoxes(blocks, {
+      statusPrefix: "ocr",
+      onSelect: (blk) => {
         document.getElementById("statusBar").textContent =
           `Selected "${blk.text}" — switch to Edit Text to replace it.`;
-      });
-      overlay.appendChild(box);
+      },
     });
-
-    document.getElementById("statusBar").textContent = `OCR complete (${data.blocks.length} words found).`;
-  } catch {
+    document.getElementById("statusBar").textContent = `OCR complete (${blocks.length} words found).`;
+  } catch (err) {
+    if (err && err.name === "AbortError") return;
     alert("OCR request failed. Check backend logs.");
   } finally {
+    if (activeOverlayController === controller) activeOverlayController = null;
     hideLoader();
   }
 });
@@ -348,7 +456,14 @@ document.getElementById("applySkewBtn").addEventListener("click", async () => {
 // MERGE PDFS
 document.getElementById("mergeFilesInput").addEventListener("change", (e) => {
   const list = document.getElementById("mergeFileList");
-  list.innerHTML = Array.from(e.target.files).map((f, i) => `<li>${i + 1}. ${f.name}</li>`).join("");
+  const fragment = document.createDocumentFragment();
+  Array.from(e.target.files).forEach((f, i) => {
+    const li = document.createElement("li");
+    li.textContent = `${i + 1}. ${f.name}`;
+    fragment.appendChild(li);
+  });
+  list.innerHTML = "";
+  list.appendChild(fragment);
 });
 document.getElementById("mergeBtn").addEventListener("click", async () => {
   const files = document.getElementById("mergeFilesInput").files;
