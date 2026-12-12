@@ -268,11 +268,19 @@ document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
   showLoader("Inserting text...");
   try {
     const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
-    if (!res.ok) throw new Error();
-    await loadPdfBlob(await res.blob(), "edited.pdf");
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
+    }
+    const blob = await res.blob();
+    try {
+      await loadPdfBlob(blob, "edited.pdf");
+    } catch (renderErr) {
+      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
+    }
     document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
-  } catch {
-    alert("Failed to add text. Check backend connection.");
+  } catch (err) {
+    alert(err?.message || "Failed to add text. Check backend connection.");
   } finally {
     hideLoader();
   }
@@ -342,13 +350,21 @@ document.getElementById("applyEditTextBtn").addEventListener("click", async () =
   showLoader("Replacing text block...");
   try {
     const res = await fetch(`${API_BASE}/api/replace-text`, { method: "POST", body: fd });
-    if (!res.ok) throw new Error();
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
+    }
+    const blob = await res.blob();
     selectedBlock = null;
     document.getElementById("applyEditTextBtn").disabled = true;
-    await loadPdfBlob(await res.blob(), "text_edited.pdf");
+    try {
+      await loadPdfBlob(blob, "text_edited.pdf");
+    } catch (renderErr) {
+      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
+    }
     document.getElementById("statusBar").textContent = "Text updated!";
-  } catch {
-    alert("Error replacing text.");
+  } catch (err) {
+    alert(err?.message || "Error replacing text.");
   } finally {
     hideLoader();
   }
@@ -440,14 +456,22 @@ document.getElementById("applySkewBtn").addEventListener("click", async () => {
   showLoader("Deskewing & rotating pages...");
   try {
     const res = await fetch(`${API_BASE}/api/skew`, { method: "POST", body: fd });
-    if (!res.ok) throw new Error();
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
+    }
+    const blob = await res.blob();
     skewSlider.value = 0;
     document.getElementById("skewVal").textContent = "0.0°";
     document.getElementById("rotate90Select").value = "0";
-    await loadPdfBlob(await res.blob(), "deskewed.pdf");
+    try {
+      await loadPdfBlob(blob, "deskewed.pdf");
+    } catch (renderErr) {
+      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
+    }
     document.getElementById("statusBar").textContent = "Pages deskewed/rotated!";
-  } catch {
-    alert("Skew operation failed.");
+  } catch (err) {
+    alert(err?.message || "Skew operation failed.");
   } finally {
     hideLoader();
   }
