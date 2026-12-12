@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 import pymupdf
 from pdf2docx import Converter
 
-app = FastAPI(title="ProPDF Studio Engine", version="3.1.0")
+app = FastAPI(title="ProPDF Studio Engine", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -88,11 +88,30 @@ def parse_page_ranges(range_str: str, total_pages: int) -> List[int]:
 
 
 def is_page_unselectable(page: pymupdf.Page) -> bool:
-    """Returns True if the page is scanned/unselectable or only has stray words/characters."""
+    """Returns True if the page is scanned/unselectable or only partially selectable
+    (e.g., stray words/headers alongside scanned or image content)."""
     raw_text = page.get_text("text").strip()
     words = [w for w in raw_text.split() if any(ch.isalnum() for ch in w)]
     alnum_count = sum(1 for ch in raw_text if ch.isalnum())
-    return len(words) <= 4 or alnum_count < 35
+
+    if len(words) <= 8 or alnum_count < 60:
+        return True
+
+    page_area = max(1.0, page.rect.width * page.rect.height)
+    has_meaningful_image = False
+    for img_info in page.get_images(full=True):
+        xref = img_info[0]
+        for r in page.get_image_rects(xref):
+            if (r.width * r.height) / page_area > 0.15:
+                has_meaningful_image = True
+                break
+        if has_meaningful_image:
+            break
+
+    if has_meaningful_image and (len(words) < 45 or alnum_count < 220):
+        return True
+
+    return False
 
 
 def extract_native_blocks(page: pymupdf.Page) -> List[dict]:
@@ -128,7 +147,7 @@ def gemini_ocr_image_bytes(
     client = get_gemini_client()
 
     prompt = (
-        f"Extract all text from this scanned document page (language hint: {lang}). "
+        f"Extract all text from this scanned or partially scanned document page (language hint: {lang}). "
         "Preserve table cells, columns, numbers, and reading order accurately. "
         "Ignore photos, logos, and non-text graphics; only extract readable text. "
         "For each text line or table cell, return its exact text, estimated font_size in pt, "
@@ -175,12 +194,26 @@ def gemini_ocr_image_bytes(
     return parsed.full_text.strip(), mapped_blocks
 
 
+def _rects_overlap_center(inner: pymupdf.Rect, outer: pymupdf.Rect) -> bool:
+    cx = (inner.x0 + inner.x1) / 2.0
+    cy = (inner.y0 + inner.y1) / 2.0
+    return outer.contains(pymupdf.Point(cx, cy))
+
+
 def embed_invisible_ocr_layer(page: pymupdf.Page, blocks: List[dict]) -> None:
-    """Embeds searchable invisible text (render_mode=3) over scanned images/tables
-    so images, table borders, and layout remain intact for editing & DOCX conversion."""
+    """Embeds searchable invisible text (render_mode=3) for non-selectable areas
+    while keeping images, table lines, and existing selectable text intact."""
+    existing_rects = [
+        pymupdf.Rect(b["bbox"])
+        for b in page.get_text("dict")["blocks"]
+        if b["type"] == 0
+    ]
+
     for blk in blocks:
         x0, y0, x1, y1 = blk["bbox"]
         rect = pymupdf.Rect(x0, y0, x1, y1)
+        if any(_rects_overlap_center(rect, er) for er in existing_rects):
+            continue
         fsize = blk.get("font_size", 11.0)
         box_h = max(6.0, y1 - y0)
         fitted_size = min(fsize, box_h * 0.85)
@@ -199,7 +232,8 @@ def auto_ocr_document(
     lang: str = "auto",
     dpi: int = 180,
 ) -> dict:
-    """Automatically detects unselectable pages and runs Gemini OCR on up to 5 scanned pages."""
+    """Automatically detects unselectable or partially selectable pages and runs
+    Gemini OCR on up to 5 scanned pages."""
     indices = target_indices if target_indices is not None else list(range(len(doc)))
     scanned_indices = [i for i in indices if is_page_unselectable(doc[i])]
 
