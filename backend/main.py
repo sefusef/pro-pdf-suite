@@ -5,8 +5,8 @@ import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Tuple
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from google import genai
@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 import pymupdf
 from pdf2docx import Converter
 
-app = FastAPI(title="ProPDF Studio Engine", version="3.0.0")
+app = FastAPI(title="ProPDF Studio Engine", version="3.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,7 +32,7 @@ GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 
 class OcrBlock(BaseModel):
-    text: str = Field(description="Recognized line or cell text")
+    text: str = Field(description="Recognized line or table cell text")
     box_2d: List[float] = Field(
         description="Bounding box [ymin, xmin, ymax, xmax] normalized 0-1000"
     )
@@ -88,10 +88,11 @@ def parse_page_ranges(range_str: str, total_pages: int) -> List[int]:
 
 
 def is_page_unselectable(page: pymupdf.Page) -> bool:
-    """Returns True if the page lacks selectable digital text (scanned/image-only)."""
+    """Returns True if the page is scanned/unselectable or only has stray words/characters."""
     raw_text = page.get_text("text").strip()
-    alnum_count = sum(1 for c in raw_text if c.isalnum())
-    return alnum_count < 15
+    words = [w for w in raw_text.split() if any(ch.isalnum() for ch in w)]
+    alnum_count = sum(1 for ch in raw_text if ch.isalnum())
+    return len(words) <= 4 or alnum_count < 35
 
 
 def extract_native_blocks(page: pymupdf.Page) -> List[dict]:
@@ -129,7 +130,7 @@ def gemini_ocr_image_bytes(
     prompt = (
         f"Extract all text from this scanned document page (language hint: {lang}). "
         "Preserve table cells, columns, numbers, and reading order accurately. "
-        "Ignore photos/logos/non-text graphics, only extract readable text. "
+        "Ignore photos, logos, and non-text graphics; only extract readable text. "
         "For each text line or table cell, return its exact text, estimated font_size in pt, "
         "and box_2d as [ymin, xmin, ymax, xmax] normalized from 0 to 1000."
     )
@@ -143,12 +144,14 @@ def gemini_ocr_image_bytes(
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
             response_json_schema=OcrPageResult.model_json_schema(),
-            temperature=0.0,
             thinking_config=types.ThinkingConfig(
                 thinking_level=types.ThinkingLevel.MINIMAL
             ),
         ),
     )
+
+    if not response.text:
+        return "", []
 
     parsed = OcrPageResult.model_validate_json(response.text)
     mapped_blocks = []
@@ -174,12 +177,11 @@ def gemini_ocr_image_bytes(
 
 def embed_invisible_ocr_layer(page: pymupdf.Page, blocks: List[dict]) -> None:
     """Embeds searchable invisible text (render_mode=3) over scanned images/tables
-    so images, table borders, and layout remain 100% intact for editing & DOCX conversion."""
+    so images, table borders, and layout remain intact for editing & DOCX conversion."""
     for blk in blocks:
         x0, y0, x1, y1 = blk["bbox"]
         rect = pymupdf.Rect(x0, y0, x1, y1)
         fsize = blk.get("font_size", 11.0)
-        # Fit font size if box height is tight
         box_h = max(6.0, y1 - y0)
         fitted_size = min(fsize, box_h * 0.85)
         page.insert_textbox(
@@ -187,7 +189,7 @@ def embed_invisible_ocr_layer(page: pymupdf.Page, blocks: List[dict]) -> None:
             blk["text"],
             fontsize=max(5.0, fitted_size),
             fontname="helv",
-            render_mode=3,  # Invisible PDF text: preserves underlying scan image & table lines
+            render_mode=3,
         )
 
 
@@ -212,7 +214,6 @@ def auto_ocr_document(
             "extracted_text": "",
         }
 
-    # Render target scanned pages to PNG bytes first (PyMuPDF objects are single-threaded)
     render_jobs = []
     for idx in pages_to_ocr:
         page = doc[idx]
@@ -257,6 +258,7 @@ async def add_text(
 ):
     doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
     if not (0 <= page_num < len(doc)):
+        doc.close()
         raise HTTPException(status_code=400, detail="Invalid page number.")
     page = doc[page_num]
     page.insert_text((x, y), text, fontsize=font_size, color=hex_to_rgb(color_hex), fontname="helv")
@@ -287,7 +289,6 @@ async def get_text_blocks(
     page = doc[page_num]
     ocr_meta = {"ocr_ran": False, "ocr_pages": [], "skipped_scanned_pages": 0, "extracted_text": ""}
 
-    # Automatically run Gemini OCR only if this page is scanned/unselectable
     if is_page_unselectable(page):
         ocr_meta = auto_ocr_document(doc, target_indices=[page_num], lang=lang, dpi=200)
 
@@ -301,7 +302,7 @@ async def get_text_blocks(
     }
 
 
-# 3. REPLACE / EDIT EXISTING TEXT BLOCK (Works seamlessly on both native & Gemini-OCR'd blocks)
+# 3. REPLACE / EDIT EXISTING TEXT BLOCK
 @app.post("/api/replace-text")
 async def replace_text(
     file: UploadFile = File(...),
@@ -316,11 +317,11 @@ async def replace_text(
 ):
     doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
     if not (0 <= page_num < len(doc)):
+        doc.close()
         raise HTTPException(status_code=400, detail="Invalid page number.")
     page = doc[page_num]
     rect = pymupdf.Rect(x0, y0, x1, y1)
 
-    # Redact only the text inside rect without destroying surrounding images/drawings
     page.add_redact_annot(rect, fill=(1, 1, 1))
     page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
 
@@ -344,7 +345,7 @@ async def replace_text(
     )
 
 
-# 4. MULTI-PAGE AUTO-OCR ENDPOINT (Up to 5 scanned pages per call, preserves images & tables)
+# 4. MULTI-PAGE AUTO-OCR ENDPOINT (Up to 5 scanned pages per call)
 @app.post("/api/auto-ocr-pdf")
 async def auto_ocr_pdf(
     file: UploadFile = File(...),
@@ -461,6 +462,7 @@ async def split_pdf(
 
     selected = parse_page_ranges(ranges, total)
     if not selected:
+        doc.close()
         raise HTTPException(status_code=400, detail="No valid pages matched that range.")
     extracted = pymupdf.open()
     for idx in selected:
@@ -521,28 +523,26 @@ async def images_to_pdf(files: List[UploadFile] = File(...)):
     )
 
 
-# 10. PDF TO DOCX (Auto-detects scanned pages -> Gemini OCR up to 5 pages -> Preserves tables & images)
+# 10. PDF TO DOCX (Auto-OCR up to 5 scanned pages + preserves tables & images)
 @app.post("/api/convert/pdf-to-docx")
 async def pdf_to_docx(
     file: UploadFile = File(...),
     lang: str = Form("auto"),
 ):
     pdf_bytes = await read_bytes(file)
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    meta = auto_ocr_document(doc, lang=lang, dpi=180)
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        meta = auto_ocr_document(doc, lang=lang, dpi=180)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = os.path.join(tmpdir, "prepared.pdf")
+            docx_path = os.path.join(tmpdir, "output.docx")
+            doc.save(pdf_path, garbage=4, deflate=True)
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        pdf_path = os.path.join(tmpdir, "prepared.pdf")
-        docx_path = os.path.join(tmpdir, "output.docx")
-        doc.save(pdf_path, garbage=4, deflate=True)
-        doc.close()
+            cv = Converter(pdf_path)
+            cv.convert(docx_path)
+            cv.close()
 
-        cv = Converter(pdf_path)
-        cv.convert(docx_path)
-        cv.close()
-
-        with open(docx_path, "rb") as f:
-            docx_bytes = f.read()
+            with open(docx_path, "rb") as f:
+                docx_bytes = f.read()
 
     return StreamingResponse(
         io.BytesIO(docx_bytes),
