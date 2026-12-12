@@ -10,6 +10,7 @@ let currentScale = window.innerWidth < 768 ? 1.0 : 1.35;
 let currentViewport = null;
 let activeTool = "add-text";
 let selectedBlock = null;
+let pendingAddCoords = null; // { x, y } when guided to Add Text from OCR
 
 // Caches & request controllers to avoid redundant work and race conditions
 let fileSignature = "";
@@ -76,6 +77,43 @@ function resolvePdfFile(inputEl) {
   return currentFile;
 }
 
+function revealToolBox(toolName) {
+  document.querySelectorAll(".pill, .tool-box").forEach((el) => el.classList.remove("active"));
+  const targetPill = document.querySelector(`.pill[data-tool="${toolName}"]`);
+  const targetBox = document.getElementById(`tool-${toolName}`);
+  if (targetPill) targetPill.classList.add("active");
+  if (targetBox) targetBox.classList.add("active");
+}
+
+function guideToAddText(pdfX, pdfY, preserveOverlay = false) {
+  pendingAddCoords = { x: pdfX, y: pdfY };
+  selectedBlock = null;
+  document.getElementById("applyEditTextBtn").disabled = true;
+  if (!preserveOverlay) {
+    document.getElementById("textOverlayLayer").innerHTML = "";
+  }
+  revealToolBox("add-text");
+  const addInput = document.getElementById("addTextInput");
+  addInput.focus();
+  document.getElementById("statusBar").textContent =
+    `Add Text ready at (${pdfX.toFixed(1)}, ${pdfY.toFixed(1)}) — enter text and click the page to place it.`;
+}
+
+function selectBlockForInlineEdit(blk, preserveOverlay = false) {
+  selectedBlock = blk;
+  pendingAddCoords = null;
+  document.getElementById("editTextInput").value = blk.text;
+  document.getElementById("editFontSize").value = blk.font_size || 12;
+  document.getElementById("applyEditTextBtn").disabled = false;
+  if (!preserveOverlay) {
+    document.getElementById("textOverlayLayer").innerHTML = "";
+  }
+  revealToolBox("edit-text");
+  document.getElementById("editTextInput").focus();
+  document.getElementById("statusBar").textContent =
+    `Editing "${blk.text}" — update text and tap "Apply Text Change".`;
+}
+
 // Wake up backend in background as soon as the app loads
 fetch(`${API_BASE}/health`, { method: "GET", cache: "no-store" }).catch(() => {});
 
@@ -100,22 +138,39 @@ document.querySelectorAll(".tab").forEach((btn) => {
 // Studio Sub-tool Switcher
 document.querySelectorAll(".pill").forEach((pill) => {
   pill.addEventListener("click", async () => {
+    const nextTool = pill.dataset.tool;
+    const leavingOcrWithBoxes =
+      activeTool === "ocr" &&
+      nextTool !== "ocr" &&
+      document.getElementById("textOverlayLayer").childElementCount > 0;
+
     document.querySelectorAll(".pill, .tool-box").forEach((el) => el.classList.remove("active"));
     pill.classList.add("active");
-    activeTool = pill.dataset.tool;
+    activeTool = nextTool;
     document.getElementById(`tool-${activeTool}`).classList.add("active");
 
-    document.getElementById("textOverlayLayer").innerHTML = "";
-    selectedBlock = null;
-    document.getElementById("applyEditTextBtn").disabled = true;
+    if (activeTool !== "add-text") {
+      pendingAddCoords = null;
+    }
 
     if (activeTool === "edit-text" && currentFile) {
-      await loadEditableTextBlocks();
+      if (selectedBlock && leavingOcrWithBoxes) {
+        document.getElementById("applyEditTextBtn").disabled = false;
+      } else {
+        document.getElementById("textOverlayLayer").innerHTML = "";
+        selectedBlock = null;
+        document.getElementById("applyEditTextBtn").disabled = true;
+        await loadEditableTextBlocks();
+      }
+    } else if (!leavingOcrWithBoxes) {
+      document.getElementById("textOverlayLayer").innerHTML = "";
+      selectedBlock = null;
+      document.getElementById("applyEditTextBtn").disabled = true;
     }
   });
 });
 
-function renderOverlayBoxes(blocks, { onSelect, statusPrefix }) {
+function renderOverlayBoxes(blocks, { statusPrefix }) {
   const overlay = document.getElementById("textOverlayLayer");
   const fragment = document.createDocumentFragment();
   const scale = currentViewport.scale;
@@ -136,11 +191,26 @@ function renderOverlayBoxes(blocks, { onSelect, statusPrefix }) {
       ev.stopPropagation();
       overlay.querySelectorAll(".text-box-hit.selected").forEach((b) => b.classList.remove("selected"));
       box.classList.add("selected");
+
+      if (statusPrefix === "ocr") {
+        const wantEdit = window.confirm(
+          `OCR text: "${blk.text}"\n\nOK = Edit this text block\nCancel = Add new text here`
+        );
+        if (wantEdit) {
+          selectBlockForInlineEdit(blk, true);
+        } else {
+          const rect = document.getElementById("pdfCanvas").getBoundingClientRect();
+          const clickX = ev.clientX ? (ev.clientX - rect.left) / scale : x0;
+          const clickY = ev.clientY ? (ev.clientY - rect.top) / scale : y1;
+          guideToAddText(clickX, clickY, true);
+        }
+        return;
+      }
+
       selectedBlock = blk;
       document.getElementById("editTextInput").value = blk.text;
       document.getElementById("editFontSize").value = blk.font_size || 12;
       document.getElementById("applyEditTextBtn").disabled = false;
-      if (onSelect) onSelect(blk);
     });
 
     fragment.appendChild(box);
@@ -149,6 +219,17 @@ function renderOverlayBoxes(blocks, { onSelect, statusPrefix }) {
   overlay.innerHTML = "";
   overlay.appendChild(fragment);
 }
+
+// Clicking empty space on the OCR overlay guides directly to Add Text on the same instance
+document.getElementById("textOverlayLayer").addEventListener("click", (e) => {
+  if (!currentFile || !currentViewport || activeTool !== "ocr") return;
+  if (e.target.closest(".text-box-hit")) return;
+
+  const rect = document.getElementById("pdfCanvas").getBoundingClientRect();
+  const pdfX = (e.clientX - rect.left) / currentViewport.scale;
+  const pdfY = (e.clientY - rect.top) / currentViewport.scale;
+  guideToAddText(pdfX, pdfY, true);
+});
 
 // Render PDF Page on Canvas
 async function renderPage(num) {
@@ -215,11 +296,44 @@ async function loadPdfBlob(blob, filename = "edited.pdf") {
   await renderPage(currentPage);
 }
 
+async function insertTextAtCoords(pdfX, pdfY) {
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("page_num", currentPage - 1);
+  fd.append("text", document.getElementById("addTextInput").value);
+  fd.append("x", pdfX.toFixed(2));
+  fd.append("y", pdfY.toFixed(2));
+  fd.append("font_size", document.getElementById("addFontSize").value);
+  fd.append("color_hex", document.getElementById("addFontColor").value);
+
+  showLoader("Inserting text...");
+  try {
+    const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
+    }
+    const blob = await res.blob();
+    pendingAddCoords = null;
+    try {
+      await loadPdfBlob(blob, "edited.pdf");
+    } catch (renderErr) {
+      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
+    }
+    document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
+  } catch (err) {
+    alert(err?.message || "Failed to add text. Check backend connection.");
+  } finally {
+    hideLoader();
+  }
+}
+
 // Open PDF in Studio
 document.getElementById("studioFileInput").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   currentPage = 1;
+  pendingAddCoords = null;
   await loadPdfBlob(file, file.name);
   document.getElementById("statusBar").textContent = `Loaded: ${file.name}`;
 });
@@ -250,40 +364,14 @@ document.getElementById("zoomOutBtn").addEventListener("click", () => {
 
 // TOOL A: Click Canvas to Add New Text
 document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
-  if (!currentFile || !currentViewport || activeTool !== "add-text") return;
+  if (!currentFile || !currentViewport) return;
 
   const rect = e.target.getBoundingClientRect();
-  const pdfX = (e.clientX - rect.left) / currentViewport.scale;
-  const pdfY = (e.clientY - rect.top) / currentViewport.scale;
+  const pdfX = pendingAddCoords ? pendingAddCoords.x : (e.clientX - rect.left) / currentViewport.scale;
+  const pdfY = pendingAddCoords ? pendingAddCoords.y : (e.clientY - rect.top) / currentViewport.scale;
 
-  const fd = new FormData();
-  fd.append("file", currentFile);
-  fd.append("page_num", currentPage - 1);
-  fd.append("text", document.getElementById("addTextInput").value);
-  fd.append("x", pdfX.toFixed(2));
-  fd.append("y", pdfY.toFixed(2));
-  fd.append("font_size", document.getElementById("addFontSize").value);
-  fd.append("color_hex", document.getElementById("addFontColor").value);
-
-  showLoader("Inserting text...");
-  try {
-    const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
-    }
-    const blob = await res.blob();
-    try {
-      await loadPdfBlob(blob, "edited.pdf");
-    } catch (renderErr) {
-      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
-    }
-    document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
-  } catch (err) {
-    alert(err?.message || "Failed to add text. Check backend connection.");
-  } finally {
-    hideLoader();
-  }
+  if (activeTool !== "add-text" && !pendingAddCoords) return;
+  await insertTextAtCoords(pdfX, pdfY);
 });
 
 // TOOL B: Fetch & Highlight Existing Text Blocks for Editing
@@ -376,19 +464,15 @@ document.getElementById("runOcrBtn").addEventListener("click", async () => {
   const lang = document.getElementById("ocrLangSelect").value;
   const cacheKey = `${fileSignature}:${currentPage - 1}:${lang}`;
   selectedBlock = null;
+  pendingAddCoords = null;
+  document.getElementById("applyEditTextBtn").disabled = true;
 
   if (ocrCache.has(cacheKey)) {
     const cached = ocrCache.get(cacheKey);
     document.getElementById("ocrResultText").value = cached.text || "(No text detected)";
-    renderOverlayBoxes(cached.blocks || [], {
-      statusPrefix: "ocr",
-      onSelect: (blk) => {
-        document.getElementById("statusBar").textContent =
-          `Selected "${blk.text}" — switch to Edit Text to replace it.`;
-      },
-    });
+    renderOverlayBoxes(cached.blocks || [], { statusPrefix: "ocr" });
     document.getElementById("statusBar").textContent =
-      `OCR complete (${(cached.blocks || []).length} words found).`;
+      `OCR complete (${(cached.blocks || []).length} words found). Click text to Edit/Add, or empty space to Add.`;
     return;
   }
 
@@ -410,23 +494,21 @@ document.getElementById("runOcrBtn").addEventListener("click", async () => {
       body: fd,
       signal: controller.signal,
     });
-    if (!res.ok) throw new Error();
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(errText || `HTTP ${res.status}`);
+    }
     const data = await res.json();
     const blocks = data.blocks || [];
     ocrCache.set(cacheKey, { text: data.text, blocks });
 
     document.getElementById("ocrResultText").value = data.text || "(No text detected)";
-    renderOverlayBoxes(blocks, {
-      statusPrefix: "ocr",
-      onSelect: (blk) => {
-        document.getElementById("statusBar").textContent =
-          `Selected "${blk.text}" — switch to Edit Text to replace it.`;
-      },
-    });
-    document.getElementById("statusBar").textContent = `OCR complete (${blocks.length} words found).`;
+    renderOverlayBoxes(blocks, { statusPrefix: "ocr" });
+    document.getElementById("statusBar").textContent =
+      `OCR complete (${blocks.length} words found). Click text to Edit/Add, or empty space to Add.`;
   } catch (err) {
     if (err && err.name === "AbortError") return;
-    alert("OCR request failed. Check backend logs.");
+    alert(`OCR request failed: ${err?.message || "check backend logs."}`);
   } finally {
     if (activeOverlayController === controller) activeOverlayController = null;
     hideLoader();
