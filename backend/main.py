@@ -1,5 +1,6 @@
 import asyncio
-from concurrent.futures import ProcessPoolExecutor
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 import tempfile
@@ -13,7 +14,7 @@ from pdf2docx import Converter
 from PIL import Image
 import pytesseract
 
-app = FastAPI(title="ProPDF Studio Engine", version="2.1.1")
+app = FastAPI(title="ProPDF Studio Engine", version="2.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,13 +26,12 @@ app.add_middleware(
 
 MAX_FILE_SIZE = 40 * 1024 * 1024  # 40 MB
 CHUNK_SIZE = 1024 * 1024  # 1 MB
-CPU_WORKERS = min(4, max(1, os.cpu_count() or 1))
-PROCESS_POOL = ProcessPoolExecutor(max_workers=CPU_WORKERS)
+THREAD_POOL = ThreadPoolExecutor(max_workers=4)
 
 
 @app.on_event("shutdown")
 def shutdown_executor():
-    PROCESS_POOL.shutdown(wait=False, cancel_futures=True)
+    THREAD_POOL.shutdown(wait=False, cancel_futures=True)
 
 
 async def read_bytes(file: UploadFile) -> bytes:
@@ -48,7 +48,7 @@ async def read_bytes(file: UploadFile) -> bytes:
 
 def run_cpu(fn, *args):
     loop = asyncio.get_running_loop()
-    return loop.run_in_executor(PROCESS_POOL, fn, *args)
+    return loop.run_in_executor(THREAD_POOL, fn, *args)
 
 
 def hex_to_rgb(hex_str: str):
@@ -85,7 +85,15 @@ def pixmap_to_pil(pix: pymupdf.Pixmap) -> Image.Image:
     return Image.frombytes("L", (pix.width, pix.height), pix.samples)
 
 
-def _add_text_sync(pdf_bytes: bytes, page_num: int, text: str, x: float, y: float, font_size: float, color_hex: str) -> bytes:
+def _add_text_sync(
+    pdf_bytes: bytes,
+    page_num: int,
+    text: str,
+    x: float,
+    y: float,
+    font_size: float,
+    color_hex: str,
+) -> bytes:
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         if not (0 <= page_num < len(doc)):
             raise ValueError("Invalid page number.")
@@ -156,20 +164,26 @@ def _replace_text_sync(
 
 
 def _ocr_page_sync(pdf_bytes: bytes, page_num: int, dpi: int, lang: str) -> dict:
+    effective_dpi = 300 if (lang == "ara" and dpi == 200) else dpi
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
         if not (0 <= page_num < len(doc)):
             raise ValueError("Invalid page number.")
         page = doc[page_num]
         rect = page.rect
-        pix = page.get_pixmap(dpi=dpi)
+        pix = page.get_pixmap(dpi=effective_dpi)
         img = pixmap_to_pil(pix)
 
-        full_text = pytesseract.image_to_string(img, lang=lang).strip()
-        ocr_data = pytesseract.image_to_data(img, lang=lang, output_type=pytesseract.Output.DICT)
+        ocr_data = pytesseract.image_to_data(
+            img,
+            lang=lang,
+            config="--psm 6",
+            output_type=pytesseract.Output.DICT,
+        )
 
         scale_x = rect.width / img.width
         scale_y = rect.height / img.height
         boxes = []
+        lines_map = defaultdict(list)
 
         for i, raw_word in enumerate(ocr_data["text"]):
             word = (raw_word or "").strip()
@@ -189,8 +203,22 @@ def _ocr_page_sync(pdf_bytes: bytes, page_num: int, dpi: int, lang: str) -> dict
                 "text": word,
                 "font_size": 12.0,
             })
+            line_key = (
+                ocr_data["block_num"][i],
+                ocr_data["par_num"][i],
+                ocr_data["line_num"][i],
+            )
+            lines_map[line_key].append((left, word))
 
-        return {"text": full_text, "blocks": boxes}
+        ordered_lines = []
+        for _, words_in_line in lines_map.items():
+            words_in_line.sort(key=lambda item: item[0])
+            line_words = [w for _, w in words_in_line]
+            if lang == "ara":
+                line_words.reverse()
+            ordered_lines.append(" ".join(line_words))
+
+        return {"text": "\n".join(ordered_lines).strip(), "blocks": boxes}
 
 
 def _skew_pages_sync(pdf_bytes: bytes, angle: float, rotate_90: int, page_range: str) -> bytes:
@@ -307,6 +335,11 @@ def _pdf_to_docx_sync(pdf_bytes: bytes) -> bytes:
             return f.read()
 
 
+@app.get("/")
+def root():
+    return {"status": "ok"}
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
@@ -394,6 +427,8 @@ async def ocr_page(
         return await run_cpu(_ocr_page_sync, pdf_bytes, page_num, dpi, lang)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    except pytesseract.TesseractError as exc:
+        raise HTTPException(status_code=500, detail=f"Tesseract OCR error ({lang}): {exc}")
 
 
 # 5. SKEW / STRAIGHTEN / ROTATE PAGES
