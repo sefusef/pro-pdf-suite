@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0" />
-  <title>ProPDF Studio — Full PDF Editor, OCR & Converter</title>
+  <title>ProPDF Studio — Full PDF Editor, Auto-OCR & Converter</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
@@ -14,7 +14,7 @@
       <h1>ProPDF Studio</h1>
     </div>
     <nav class="tabs" id="mainTabs">
-      <button class="tab active" data-mode="studio">Edit & OCR</button>
+      <button class="tab active" data-mode="studio">Edit Studio</button>
       <button class="tab" data-mode="merge">Merge</button>
       <button class="tab" data-mode="split">Split</button>
       <button class="tab" data-mode="convert">Convert</button>
@@ -22,7 +22,7 @@
   </header>
 
   <main class="workspace">
-    <!-- 1. VISUAL EDITOR, OCR & SKEW STUDIO -->
+    <!-- 1. VISUAL EDITOR & SKEW STUDIO -->
     <section id="panel-studio" class="panel active">
       <aside class="sidebar">
         <div class="file-actions">
@@ -33,11 +33,10 @@
           <button id="downloadCurrentBtn" class="btn secondary full" disabled>Save PDF</button>
         </div>
 
-        <!-- Sub-tool switcher -->
+        <!-- Sub-tool switcher (Auto-OCR runs automatically when needed) -->
         <div class="subtool-pills">
           <button class="pill active" data-tool="add-text">+ Add Text</button>
           <button class="pill" data-tool="edit-text">Edit Text</button>
-          <button class="pill" data-tool="ocr">OCR Scan</button>
           <button class="pill" data-tool="skew">Skew</button>
         </div>
 
@@ -58,9 +57,9 @@
           </div>
         </div>
 
-        <!-- Tool B: Edit Existing Text -->
+        <!-- Tool B: Edit Existing or Scanned Text (Auto Gemini OCR) -->
         <div id="tool-edit-text" class="tool-box">
-          <p class="hint">Tap any highlighted text box on the PDF to modify or clear it.</p>
+          <p class="hint">Tap any highlighted text box on the page to edit. Scanned pages are detected and recognized automatically.</p>
           <label>Selected Text Block</label>
           <textarea id="editTextInput" rows="3" placeholder="Tap a highlighted box on the page..."></textarea>
           <div class="row">
@@ -76,22 +75,7 @@
           <button id="applyEditTextBtn" class="btn primary full" disabled>Apply Text Change</button>
         </div>
 
-        <!-- Tool C: OCR Scan for Non-Selectable PDFs -->
-        <div id="tool-ocr" class="tool-box">
-          <p class="hint">Extract text from scanned/image PDFs, then tap any detected word box to edit it.</p>
-          <label>OCR Language</label>
-          <select id="ocrLangSelect">
-            <option value="eng">English (eng)</option>
-            <option value="swa">Swahili (swa)</option>
-            <option value="ara">Arabic (ara)</option>
-            <option value="fra">French (fra)</option>
-          </select>
-          <button id="runOcrBtn" class="btn primary full" disabled>Run OCR on Current Page</button>
-          <label>Recognized OCR Text</label>
-          <textarea id="ocrResultText" rows="4" placeholder="Recognized text appears here..."></textarea>
-        </div>
-
-        <!-- Tool D: Skew & Rotate -->
+        <!-- Tool C: Skew & Rotate -->
         <div id="tool-skew" class="tool-box">
           <p class="hint">Straighten crooked scans or rotate pages.</p>
           <label>Fine Skew Angle: <strong id="skewVal">0.0°</strong></label>
