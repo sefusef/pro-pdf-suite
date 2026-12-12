@@ -10,14 +10,7 @@ let currentScale = window.innerWidth < 768 ? 1.0 : 1.35;
 let currentViewport = null;
 let activeTool = "add-text";
 let selectedBlock = null;
-let pendingAddCoords = null; // { x, y } when guided to Add Text from OCR
-
-// Caches & request controllers to avoid redundant work and race conditions
-let fileSignature = "";
-const textBlocksCache = new Map(); // key: `${fileSignature}:${pageNum}`
-const ocrCache = new Map();        // key: `${fileSignature}:${pageNum}:${lang}`
-let activeOverlayController = null;
-let activeRenderTask = null;
+let isOcrPrepared = false;
 
 const loader = document.getElementById("globalLoader");
 const loaderText = document.getElementById("loaderText");
@@ -36,25 +29,8 @@ function triggerDownload(blob, filename) {
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
-  document.body.appendChild(a);
   a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function getFileSignature(file) {
-  return file ? `${file.name}:${file.size}:${file.lastModified}` : "";
-}
-
-function setActiveFile(file) {
-  const nextSig = getFileSignature(file);
-  if (nextSig !== fileSignature) {
-    fileSignature = nextSig;
-    textBlocksCache.clear();
-    ocrCache.clear();
-  }
-  currentFile = file;
-  syncSharedFileUI();
+  URL.revokeObjectURL(url);
 }
 
 function syncSharedFileUI() {
@@ -64,60 +40,73 @@ function syncSharedFileUI() {
   document.querySelectorAll(".shared-file-note").forEach((el) => {
     el.textContent = label;
   });
-  document.getElementById("runOcrBtn").disabled = !currentFile;
   document.getElementById("downloadCurrentBtn").disabled = !currentFile;
   document.getElementById("applySkewBtn").disabled = !currentFile;
 }
 
 function resolvePdfFile(inputEl) {
   if (inputEl && inputEl.files && inputEl.files[0]) {
-    setActiveFile(inputEl.files[0]);
+    currentFile = inputEl.files[0];
+    isOcrPrepared = false;
+    syncSharedFileUI();
     return currentFile;
   }
   return currentFile;
 }
 
-function revealToolBox(toolName) {
-  document.querySelectorAll(".pill, .tool-box").forEach((el) => el.classList.remove("active"));
-  const targetPill = document.querySelector(`.pill[data-tool="${toolName}"]`);
-  const targetBox = document.getElementById(`tool-${toolName}`);
-  if (targetPill) targetPill.classList.add("active");
-  if (targetBox) targetBox.classList.add("active");
-}
-
-function guideToAddText(pdfX, pdfY, preserveOverlay = false) {
-  pendingAddCoords = { x: pdfX, y: pdfY };
-  selectedBlock = null;
-  document.getElementById("applyEditTextBtn").disabled = true;
-  if (!preserveOverlay) {
-    document.getElementById("textOverlayLayer").innerHTML = "";
+// Check client-side if PDF has unselectable/scanned pages
+async function detectUnselectablePages(doc) {
+  const scannedPages = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    const page = await doc.getPage(p);
+    const content = await page.getTextContent();
+    const raw = content.items.map((item) => item.str).join("").trim();
+    const alnum = raw.replace(/[^a-zA-Z0-9\u0600-\u06FF]/g, "").length;
+    if (alnum < 15) {
+      scannedPages.push(p);
+    }
   }
-  revealToolBox("add-text");
-  const addInput = document.getElementById("addTextInput");
-  addInput.focus();
-  document.getElementById("statusBar").textContent =
-    `Add Text ready at (${pdfX.toFixed(1)}, ${pdfY.toFixed(1)}) — enter text and click the page to place it.`;
+  return scannedPages;
 }
 
-function selectBlockForInlineEdit(blk, preserveOverlay = false) {
-  selectedBlock = blk;
-  pendingAddCoords = null;
-  document.getElementById("editTextInput").value = blk.text;
-  document.getElementById("editFontSize").value = blk.font_size || 12;
-  document.getElementById("applyEditTextBtn").disabled = false;
-  if (!preserveOverlay) {
-    document.getElementById("textOverlayLayer").innerHTML = "";
+// Automatically prepare scanned PDFs using Gemini 3.5 Flash-Lite (up to 5 scanned pages)
+async function autoPrepareScannedPdfIfNeeded() {
+  if (!pdfDoc || !currentFile || isOcrPrepared) return;
+  const scannedPages = await detectUnselectablePages(pdfDoc);
+  if (scannedPages.length === 0) {
+    isOcrPrepared = true;
+    return;
   }
-  revealToolBox("edit-text");
-  document.getElementById("editTextInput").focus();
-  document.getElementById("statusBar").textContent =
-    `Editing "${blk.text}" — update text and tap "Apply Text Change".`;
+
+  const targetCount = Math.min(5, scannedPages.length);
+  showLoader(`Scanned PDF detected — auto-recognizing ${targetCount} page(s) with Gemini AI...`);
+  try {
+    const fd = new FormData();
+    fd.append("file", currentFile);
+    const res = await fetch(`${API_BASE}/api/auto-ocr-pdf`, { method: "POST", body: fd });
+    if (!res.ok) throw new Error();
+
+    const skipped = parseInt(res.headers.get("X-OCR-Skipped") || "0", 10);
+    const ocrPages = res.headers.get("X-OCR-Pages") || "";
+    const ocrBlob = await res.blob();
+
+    currentFile = new File([ocrBlob], currentFile.name, { type: "application/pdf" });
+    const buf = await ocrBlob.arrayBuffer();
+    pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
+    isOcrPrepared = true;
+
+    const skipNote = skipped > 0 ? ` (${skipped} extra scanned page(s) skipped due to 5-page limit)` : "";
+    document.getElementById("statusBar").textContent =
+      `Auto-OCR ready on page(s): ${ocrPages}${skipNote}.`;
+  } catch {
+    document.getElementById("statusBar").textContent =
+      "Loaded scanned PDF (auto-OCR unavailable; check server API key).";
+  } finally {
+    hideLoader();
+  }
 }
 
-// Wake up backend in background as soon as the app loads
-fetch(`${API_BASE}/health`, { method: "GET", cache: "no-store" }).catch(() => {});
-
-// Top Navigation Tabs (keeps currentFile across all tabs)
+// Top Navigation Tabs
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", async () => {
     document.querySelectorAll(".tab, .panel").forEach((el) => el.classList.remove("active"));
@@ -127,7 +116,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
 
     if (btn.dataset.mode === "studio" && currentFile) {
       if (!pdfDoc) {
-        await loadPdfBlob(currentFile, currentFile.name);
+        await loadPdfBlob(currentFile, currentFile.name, true);
       } else {
         await renderPage(currentPage);
       }
@@ -138,129 +127,36 @@ document.querySelectorAll(".tab").forEach((btn) => {
 // Studio Sub-tool Switcher
 document.querySelectorAll(".pill").forEach((pill) => {
   pill.addEventListener("click", async () => {
-    const nextTool = pill.dataset.tool;
-    const leavingOcrWithBoxes =
-      activeTool === "ocr" &&
-      nextTool !== "ocr" &&
-      document.getElementById("textOverlayLayer").childElementCount > 0;
-
     document.querySelectorAll(".pill, .tool-box").forEach((el) => el.classList.remove("active"));
     pill.classList.add("active");
-    activeTool = nextTool;
+    activeTool = pill.dataset.tool;
     document.getElementById(`tool-${activeTool}`).classList.add("active");
 
-    if (activeTool !== "add-text") {
-      pendingAddCoords = null;
-    }
+    document.getElementById("textOverlayLayer").innerHTML = "";
+    selectedBlock = null;
+    document.getElementById("applyEditTextBtn").disabled = true;
 
     if (activeTool === "edit-text" && currentFile) {
-      if (selectedBlock && leavingOcrWithBoxes) {
-        document.getElementById("applyEditTextBtn").disabled = false;
-      } else {
-        document.getElementById("textOverlayLayer").innerHTML = "";
-        selectedBlock = null;
-        document.getElementById("applyEditTextBtn").disabled = true;
-        await loadEditableTextBlocks();
-      }
-    } else if (!leavingOcrWithBoxes) {
-      document.getElementById("textOverlayLayer").innerHTML = "";
-      selectedBlock = null;
-      document.getElementById("applyEditTextBtn").disabled = true;
+      await loadEditableTextBlocks();
     }
   });
-});
-
-function renderOverlayBoxes(blocks, { statusPrefix }) {
-  const overlay = document.getElementById("textOverlayLayer");
-  const fragment = document.createDocumentFragment();
-  const scale = currentViewport.scale;
-
-  blocks.forEach((blk) => {
-    const [x0, y0, x1, y1] = blk.bbox;
-    const box = document.createElement("div");
-    box.className = "text-box-hit";
-    if (blk.text && statusPrefix === "ocr") {
-      box.title = blk.text;
-    }
-    box.style.left = `${x0 * scale}px`;
-    box.style.top = `${y0 * scale}px`;
-    box.style.width = `${Math.max(8, (x1 - x0) * scale)}px`;
-    box.style.height = `${Math.max(8, (y1 - y0) * scale)}px`;
-
-    box.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      overlay.querySelectorAll(".text-box-hit.selected").forEach((b) => b.classList.remove("selected"));
-      box.classList.add("selected");
-
-      if (statusPrefix === "ocr") {
-        const wantEdit = window.confirm(
-          `OCR text: "${blk.text}"\n\nOK = Edit this text block\nCancel = Add new text here`
-        );
-        if (wantEdit) {
-          selectBlockForInlineEdit(blk, true);
-        } else {
-          const rect = document.getElementById("pdfCanvas").getBoundingClientRect();
-          const clickX = ev.clientX ? (ev.clientX - rect.left) / scale : x0;
-          const clickY = ev.clientY ? (ev.clientY - rect.top) / scale : y1;
-          guideToAddText(clickX, clickY, true);
-        }
-        return;
-      }
-
-      selectedBlock = blk;
-      document.getElementById("editTextInput").value = blk.text;
-      document.getElementById("editFontSize").value = blk.font_size || 12;
-      document.getElementById("applyEditTextBtn").disabled = false;
-    });
-
-    fragment.appendChild(box);
-  });
-
-  overlay.innerHTML = "";
-  overlay.appendChild(fragment);
-}
-
-// Clicking empty space on the OCR overlay guides directly to Add Text on the same instance
-document.getElementById("textOverlayLayer").addEventListener("click", (e) => {
-  if (!currentFile || !currentViewport || activeTool !== "ocr") return;
-  if (e.target.closest(".text-box-hit")) return;
-
-  const rect = document.getElementById("pdfCanvas").getBoundingClientRect();
-  const pdfX = (e.clientX - rect.left) / currentViewport.scale;
-  const pdfY = (e.clientY - rect.top) / currentViewport.scale;
-  guideToAddText(pdfX, pdfY, true);
 });
 
 // Render PDF Page on Canvas
 async function renderPage(num) {
   if (!pdfDoc) return;
-
-  if (activeRenderTask) {
-    try {
-      activeRenderTask.cancel();
-    } catch {}
-  }
-
   const page = await pdfDoc.getPage(num);
   currentViewport = page.getViewport({ scale: currentScale });
 
   const canvas = document.getElementById("pdfCanvas");
   const ctx = canvas.getContext("2d");
-  canvas.width = Math.floor(currentViewport.width);
-  canvas.height = Math.floor(currentViewport.height);
+  canvas.width = currentViewport.width;
+  canvas.height = currentViewport.height;
 
   const skewAngle = activeTool === "skew" ? parseFloat(document.getElementById("skewSlider").value) : 0;
   canvas.style.transform = `rotate(${skewAngle}deg)`;
 
-  activeRenderTask = page.render({ canvasContext: ctx, viewport: currentViewport });
-  try {
-    await activeRenderTask.promise;
-  } catch (err) {
-    if (err && err.name === "RenderingCancelledException") return;
-    throw err;
-  } finally {
-    activeRenderTask = null;
-  }
+  await page.render({ canvasContext: ctx, viewport: currentViewport }).promise;
 
   document.getElementById("pageIndicator").textContent = `${num} / ${pdfDoc.numPages}`;
   document.getElementById("prevPage").disabled = num <= 1;
@@ -269,73 +165,31 @@ async function renderPage(num) {
 
   if (activeTool === "edit-text") {
     await loadEditableTextBlocks();
-  } else if (activeTool !== "ocr") {
+  } else {
     document.getElementById("textOverlayLayer").innerHTML = "";
   }
 }
 
-async function loadPdfBlob(blob, filename = "edited.pdf") {
-  const nextFile =
-    blob instanceof File && blob.name === filename
-      ? blob
-      : new File([blob], filename, { type: "application/pdf" });
-  setActiveFile(nextFile);
-
-  // Copy bytes so pdf.js worker transfer cannot detach or mutate the original buffer
-  const rawBuf = await nextFile.arrayBuffer();
-  const workerData = new Uint8Array(rawBuf.slice(0));
-
-  if (pdfDoc) {
-    try {
-      await pdfDoc.destroy();
-    } catch {}
-  }
-
-  pdfDoc = await pdfjsLib.getDocument({ data: workerData }).promise;
+async function loadPdfBlob(blob, filename = "edited.pdf", runAutoOcr = false) {
+  currentFile = new File([blob], filename, { type: "application/pdf" });
+  const buf = await blob.arrayBuffer();
+  pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
   if (currentPage > pdfDoc.numPages) currentPage = pdfDoc.numPages;
+
+  if (runAutoOcr) {
+    isOcrPrepared = false;
+    await autoPrepareScannedPdfIfNeeded();
+  }
   await renderPage(currentPage);
 }
 
-async function insertTextAtCoords(pdfX, pdfY) {
-  const fd = new FormData();
-  fd.append("file", currentFile);
-  fd.append("page_num", currentPage - 1);
-  fd.append("text", document.getElementById("addTextInput").value);
-  fd.append("x", pdfX.toFixed(2));
-  fd.append("y", pdfY.toFixed(2));
-  fd.append("font_size", document.getElementById("addFontSize").value);
-  fd.append("color_hex", document.getElementById("addFontColor").value);
-
-  showLoader("Inserting text...");
-  try {
-    const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
-    }
-    const blob = await res.blob();
-    pendingAddCoords = null;
-    try {
-      await loadPdfBlob(blob, "edited.pdf");
-    } catch (renderErr) {
-      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
-    }
-    document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
-  } catch (err) {
-    alert(err?.message || "Failed to add text. Check backend connection.");
-  } finally {
-    hideLoader();
-  }
-}
-
-// Open PDF in Studio
+// Open PDF in Studio (triggers automatic scanned detection & OCR if needed)
 document.getElementById("studioFileInput").addEventListener("change", async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   currentPage = 1;
-  pendingAddCoords = null;
-  await loadPdfBlob(file, file.name);
   document.getElementById("statusBar").textContent = `Loaded: ${file.name}`;
+  await loadPdfBlob(file, file.name, true);
 });
 
 document.getElementById("downloadCurrentBtn").addEventListener("click", () => {
@@ -351,47 +205,50 @@ document.getElementById("nextPage").addEventListener("click", () => {
 });
 document.getElementById("zoomInBtn").addEventListener("click", () => {
   if (pdfDoc) {
-    currentScale = Math.min(2.5, Number((currentScale + 0.2).toFixed(2)));
+    currentScale = Math.min(2.5, currentScale + 0.2);
     renderPage(currentPage);
   }
 });
 document.getElementById("zoomOutBtn").addEventListener("click", () => {
   if (pdfDoc) {
-    currentScale = Math.max(0.5, Number((currentScale - 0.2).toFixed(2)));
+    currentScale = Math.max(0.5, currentScale - 0.2);
     renderPage(currentPage);
   }
 });
 
 // TOOL A: Click Canvas to Add New Text
 document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
-  if (!currentFile || !currentViewport) return;
+  if (!currentFile || !currentViewport || activeTool !== "add-text") return;
 
   const rect = e.target.getBoundingClientRect();
-  const pdfX = pendingAddCoords ? pendingAddCoords.x : (e.clientX - rect.left) / currentViewport.scale;
-  const pdfY = pendingAddCoords ? pendingAddCoords.y : (e.clientY - rect.top) / currentViewport.scale;
+  const pdfX = (e.clientX - rect.left) / currentViewport.scale;
+  const pdfY = (e.clientY - rect.top) / currentViewport.scale;
 
-  if (activeTool !== "add-text" && !pendingAddCoords) return;
-  await insertTextAtCoords(pdfX, pdfY);
+  const fd = new FormData();
+  fd.append("file", currentFile);
+  fd.append("page_num", currentPage - 1);
+  fd.append("text", document.getElementById("addTextInput").value);
+  fd.append("x", pdfX.toFixed(2));
+  fd.append("y", pdfY.toFixed(2));
+  fd.append("font_size", document.getElementById("addFontSize").value);
+  fd.append("color_hex", document.getElementById("addFontColor").value);
+
+  showLoader("Inserting text...");
+  try {
+    const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
+    if (!res.ok) throw new Error();
+    await loadPdfBlob(await res.blob(), "edited.pdf", false);
+    document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
+  } catch {
+    alert("Failed to add text. Check backend connection.");
+  } finally {
+    hideLoader();
+  }
 });
 
-// TOOL B: Fetch & Highlight Existing Text Blocks for Editing
+// TOOL B: Fetch & Highlight Existing or Auto-OCR'd Text Blocks for Editing
 async function loadEditableTextBlocks() {
-  if (!currentFile || !currentViewport) return;
   const overlay = document.getElementById("textOverlayLayer");
-  const cacheKey = `${fileSignature}:${currentPage - 1}`;
-
-  if (textBlocksCache.has(cacheKey)) {
-    const cachedBlocks = textBlocksCache.get(cacheKey);
-    renderOverlayBoxes(cachedBlocks, { statusPrefix: "blocks" });
-    document.getElementById("statusBar").textContent =
-      `Found ${cachedBlocks.length} selectable text blocks (if 0, try OCR Scan).`;
-    return;
-  }
-
-  if (activeOverlayController) activeOverlayController.abort();
-  const controller = new AbortController();
-  activeOverlayController = controller;
-
   overlay.innerHTML = "";
   const fd = new FormData();
   fd.append("file", currentFile);
@@ -399,24 +256,34 @@ async function loadEditableTextBlocks() {
 
   showLoader("Detecting editable text blocks...");
   try {
-    const res = await fetch(`${API_BASE}/api/get-text-blocks`, {
-      method: "POST",
-      body: fd,
-      signal: controller.signal,
-    });
-    if (!res.ok) throw new Error();
+    const res = await fetch(`${API_BASE}/api/get-text-blocks`, { method: "POST", body: fd });
     const data = await res.json();
-    const blocks = data.blocks || [];
-    textBlocksCache.set(cacheKey, blocks);
+    data.blocks.forEach((blk) => {
+      const [x0, y0, x1, y1] = blk.bbox;
+      const box = document.createElement("div");
+      box.className = "text-box-hit";
+      box.style.left = `${x0 * currentViewport.scale}px`;
+      box.style.top = `${y0 * currentViewport.scale}px`;
+      box.style.width = `${Math.max(8, (x1 - x0) * currentViewport.scale)}px`;
+      box.style.height = `${Math.max(8, (y1 - y0) * currentViewport.scale)}px`;
 
-    renderOverlayBoxes(blocks, { statusPrefix: "blocks" });
+      box.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        document.querySelectorAll(".text-box-hit").forEach((b) => b.classList.remove("selected"));
+        box.classList.add("selected");
+        selectedBlock = blk;
+        document.getElementById("editTextInput").value = blk.text;
+        document.getElementById("editFontSize").value = blk.font_size;
+        document.getElementById("applyEditTextBtn").disabled = false;
+      });
+      overlay.appendChild(box);
+    });
+    const sourceLabel = data.ocr_ran ? "via Gemini AI OCR" : "from PDF";
     document.getElementById("statusBar").textContent =
-      `Found ${blocks.length} selectable text blocks (if 0, try OCR Scan).`;
-  } catch (err) {
-    if (err && err.name === "AbortError") return;
+      `Found ${data.blocks.length} editable text blocks (${sourceLabel}).`;
+  } catch {
     document.getElementById("statusBar").textContent = "Could not detect text blocks.";
   } finally {
-    if (activeOverlayController === controller) activeOverlayController = null;
     hideLoader();
   }
 }
@@ -438,84 +305,19 @@ document.getElementById("applyEditTextBtn").addEventListener("click", async () =
   showLoader("Replacing text block...");
   try {
     const res = await fetch(`${API_BASE}/api/replace-text`, { method: "POST", body: fd });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
-    }
-    const blob = await res.blob();
+    if (!res.ok) throw new Error();
     selectedBlock = null;
     document.getElementById("applyEditTextBtn").disabled = true;
-    try {
-      await loadPdfBlob(blob, "text_edited.pdf");
-    } catch (renderErr) {
-      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
-    }
-    document.getElementById("statusBar").textContent = "Text updated!";
-  } catch (err) {
-    alert(err?.message || "Error replacing text.");
+    await loadPdfBlob(await res.blob(), "text_edited.pdf", false);
+    document.getElementById("statusBar").textContent = "Text updated while preserving images & tables!";
+  } catch {
+    alert("Error replacing text.");
   } finally {
     hideLoader();
   }
 });
 
-// TOOL C: OCR Scan for Non-Selectable / Scanned PDFs
-document.getElementById("runOcrBtn").addEventListener("click", async () => {
-  if (!currentFile || !currentViewport) return alert("Open a PDF first.");
-  const lang = document.getElementById("ocrLangSelect").value;
-  const cacheKey = `${fileSignature}:${currentPage - 1}:${lang}`;
-  selectedBlock = null;
-  pendingAddCoords = null;
-  document.getElementById("applyEditTextBtn").disabled = true;
-
-  if (ocrCache.has(cacheKey)) {
-    const cached = ocrCache.get(cacheKey);
-    document.getElementById("ocrResultText").value = cached.text || "(No text detected)";
-    renderOverlayBoxes(cached.blocks || [], { statusPrefix: "ocr" });
-    document.getElementById("statusBar").textContent =
-      `OCR complete (${(cached.blocks || []).length} words found). Click text to Edit/Add, or empty space to Add.`;
-    return;
-  }
-
-  if (activeOverlayController) activeOverlayController.abort();
-  const controller = new AbortController();
-  activeOverlayController = controller;
-
-  document.getElementById("textOverlayLayer").innerHTML = "";
-
-  const fd = new FormData();
-  fd.append("file", currentFile);
-  fd.append("page_num", currentPage - 1);
-  fd.append("lang", lang);
-
-  showLoader("Running Tesseract OCR on scanned page...");
-  try {
-    const res = await fetch(`${API_BASE}/api/ocr-page`, {
-      method: "POST",
-      body: fd,
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(errText || `HTTP ${res.status}`);
-    }
-    const data = await res.json();
-    const blocks = data.blocks || [];
-    ocrCache.set(cacheKey, { text: data.text, blocks });
-
-    document.getElementById("ocrResultText").value = data.text || "(No text detected)";
-    renderOverlayBoxes(blocks, { statusPrefix: "ocr" });
-    document.getElementById("statusBar").textContent =
-      `OCR complete (${blocks.length} words found). Click text to Edit/Add, or empty space to Add.`;
-  } catch (err) {
-    if (err && err.name === "AbortError") return;
-    alert(`OCR request failed: ${err?.message || "check backend logs."}`);
-  } finally {
-    if (activeOverlayController === controller) activeOverlayController = null;
-    hideLoader();
-  }
-});
-
-// TOOL D: Skew & Rotate Live Preview + Backend Apply
+// TOOL C: Skew & Rotate Live Preview + Backend Apply
 const skewSlider = document.getElementById("skewSlider");
 skewSlider.addEventListener("input", () => {
   document.getElementById("skewVal").textContent = `${parseFloat(skewSlider.value).toFixed(1)}°`;
@@ -538,22 +340,14 @@ document.getElementById("applySkewBtn").addEventListener("click", async () => {
   showLoader("Deskewing & rotating pages...");
   try {
     const res = await fetch(`${API_BASE}/api/skew`, { method: "POST", body: fd });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => "");
-      throw new Error(`Server returned HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
-    }
-    const blob = await res.blob();
+    if (!res.ok) throw new Error();
     skewSlider.value = 0;
     document.getElementById("skewVal").textContent = "0.0°";
     document.getElementById("rotate90Select").value = "0";
-    try {
-      await loadPdfBlob(blob, "deskewed.pdf");
-    } catch (renderErr) {
-      throw new Error(`PDF reload failed after server 200 OK: ${renderErr?.message || renderErr}`);
-    }
+    await loadPdfBlob(await res.blob(), "deskewed.pdf", false);
     document.getElementById("statusBar").textContent = "Pages deskewed/rotated!";
-  } catch (err) {
-    alert(err?.message || "Skew operation failed.");
+  } catch {
+    alert("Skew operation failed.");
   } finally {
     hideLoader();
   }
@@ -562,14 +356,7 @@ document.getElementById("applySkewBtn").addEventListener("click", async () => {
 // MERGE PDFS
 document.getElementById("mergeFilesInput").addEventListener("change", (e) => {
   const list = document.getElementById("mergeFileList");
-  const fragment = document.createDocumentFragment();
-  Array.from(e.target.files).forEach((f, i) => {
-    const li = document.createElement("li");
-    li.textContent = `${i + 1}. ${f.name}`;
-    fragment.appendChild(li);
-  });
-  list.innerHTML = "";
-  list.appendChild(fragment);
+  list.innerHTML = Array.from(e.target.files).map((f, i) => `<li>${i + 1}. ${f.name}</li>`).join("");
 });
 document.getElementById("mergeBtn").addEventListener("click", async () => {
   const files = document.getElementById("mergeFilesInput").files;
@@ -585,7 +372,7 @@ document.getElementById("mergeBtn").addEventListener("click", async () => {
   }
 });
 
-// SPLIT PDF (uses newly chosen file or active currentFile)
+// SPLIT PDF
 document.getElementById("splitFileInput").addEventListener("change", () => syncSharedFileUI());
 document.getElementById("splitModeSelect").addEventListener("change", (e) => {
   document.getElementById("splitRangeGroup").style.display = e.target.value === "range" ? "block" : "none";
@@ -614,7 +401,7 @@ document.getElementById("pdfToDocxBtn").addEventListener("click", async () => {
   if (!file) return alert("Open or select a PDF file first.");
   const fd = new FormData();
   fd.append("file", file);
-  showLoader("Converting PDF to Word (.docx)...");
+  showLoader("Converting PDF to Word (.docx) with auto-OCR & table/image preservation...");
   try {
     const res = await fetch(`${API_BASE}/api/convert/pdf-to-docx`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "converted.docx");
