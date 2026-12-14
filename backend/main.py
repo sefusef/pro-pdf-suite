@@ -139,19 +139,45 @@ async def replace_text(
     if not (0 <= page_num < len(doc)):
         doc.close()
         raise HTTPException(status_code=400, detail="Invalid page number.")
+
     page = doc[page_num]
-    rect = pymupdf.Rect(x0, y0, x1, y1)
+    # Add tiny vertical breathing room so ascenders/descenders don't clip or overflow
+    pad_y = max(2.0, font_size * 0.2)
+    rect = pymupdf.Rect(
+        max(0.0, x0 - 1.0),
+        max(0.0, y0 - pad_y),
+        min(page.rect.width, x1 + 4.0),
+        min(page.rect.height, y1 + pad_y),
+    )
+
     page.add_redact_annot(rect, fill=(1, 1, 1))
     page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
-    if new_text.strip():
-        page.insert_textbox(
+
+    clean_text = new_text.strip()
+    if clean_text:
+        rgb = hex_to_rgb(color_hex)
+        # Try textbox first; if box is too short for the requested font_size, draw directly at baseline
+        rc = page.insert_textbox(
             rect,
-            new_text,
+            clean_text,
             fontsize=font_size,
-            color=hex_to_rgb(color_hex),
+            color=rgb,
             fontname="helv",
             align=pymupdf.TEXT_ALIGN_LEFT,
         )
+        if rc < 0:
+            lines = clean_text.splitlines() or [clean_text]
+            baseline_y = rect.y0 + font_size * 0.85
+            for line in lines:
+                page.insert_text(
+                    (rect.x0 + 1.0, baseline_y),
+                    line,
+                    fontsize=font_size,
+                    color=rgb,
+                    fontname="helv",
+                )
+                baseline_y += font_size * 1.2
+
     buf = io.BytesIO()
     doc.save(buf, garbage=4, deflate=True)
     doc.close()
@@ -161,50 +187,6 @@ async def replace_text(
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=text_edited.pdf"},
     )
-
-
-# 4. SKEW / STRAIGHTEN / ROTATE PAGES
-@app.post("/api/skew")
-async def skew_pages(
-    file: UploadFile = File(...),
-    angle: float = Form(0.0),
-    rotate_90: int = Form(0),
-    page_range: str = Form("all"),
-):
-    doc = pymupdf.open(stream=await read_bytes(file), filetype="pdf")
-    total = len(doc)
-    targets = list(range(total)) if page_range.strip().lower() == "all" else parse_page_ranges(page_range, total)
-
-    out_doc = pymupdf.open()
-    for idx in range(total):
-        src_page = doc[idx]
-        if rotate_90 in (90, 180, 270) and idx in targets:
-            src_page.set_rotation((src_page.rotation + rotate_90) % 360)
-
-        rect = src_page.rect
-        new_page = out_doc.new_page(width=rect.width, height=rect.height)
-
-        if idx in targets and abs(angle) > 0.01:
-            pix = src_page.get_pixmap(dpi=150)
-            img = Image.open(io.BytesIO(pix.tobytes("png")))
-            rotated = img.rotate(-angle, resample=Image.Resampling.BICUBIC, expand=False, fillcolor=(255, 255, 255))
-            img_buf = io.BytesIO()
-            rotated.save(img_buf, format="PNG")
-            new_page.insert_image(rect, stream=img_buf.getvalue())
-        else:
-            new_page.show_pdf_page(rect, doc, idx)
-
-    buf = io.BytesIO()
-    out_doc.save(buf, garbage=4, deflate=True)
-    out_doc.close()
-    doc.close()
-    buf.seek(0)
-    return StreamingResponse(
-        buf,
-        media_type="application/pdf",
-        headers={"Content-Disposition": "attachment; filename=deskewed.pdf"},
-    )
-
 
 # 5. MERGE PDFS
 @app.post("/api/merge")
