@@ -10,12 +10,11 @@ let currentScale = window.innerWidth < 768 ? 1.0 : 1.35;
 let currentViewport = null;
 let activeTool = "add-text";
 let selectedBlock = null;
-let ocrCheckedPages = new Set();
 
 const loader = document.getElementById("globalLoader");
 const loaderText = document.getElementById("loaderText");
 
-function showLoader(msg = "Processing on Python server (first wake-up may take ~45s)...") {
+function showLoader(msg = "Processing on server...") {
   loaderText.textContent = msg;
   loader.classList.remove("hidden");
 }
@@ -47,97 +46,11 @@ function syncSharedFileUI() {
 function resolvePdfFile(inputEl) {
   if (inputEl && inputEl.files && inputEl.files[0]) {
     currentFile = inputEl.files[0];
-    ocrCheckedPages.clear();
     selectedBlock = null;
     syncSharedFileUI();
     return currentFile;
   }
   return currentFile;
-}
-
-// Detect pages with no selectable text, only stray words, or sparse text over large images
-async function detectUnselectablePages(doc) {
-  const scannedPages = [];
-  for (let p = 1; p <= doc.numPages; p++) {
-    const page = await doc.getPage(p);
-    const viewport = page.getViewport({ scale: 1.0 });
-    const pageArea = Math.max(1.0, viewport.width * viewport.height);
-
-    const content = await page.getTextContent();
-    const raw = content.items.map((item) => item.str).join(" ").trim();
-    const words = raw.split(/\s+/).filter((w) => /[a-zA-Z0-9\u0600-\u06FF]/.test(w));
-    const alnum = raw.replace(/[^a-zA-Z0-9\u0600-\u06FF]/g, "").length;
-
-    if (words.length <= 8 || alnum < 60) {
-      scannedPages.push(p);
-      continue;
-    }
-
-    const opList = await page.getOperatorList();
-    let largeImageArea = 0;
-    for (let i = 0; i < opList.fnArray.length; i++) {
-      const fn = opList.fnArray[i];
-      if (
-        fn === pdfjsLib.OPS.paintImageXObject ||
-        fn === pdfjsLib.OPS.paintInlineImageXObject ||
-        fn === pdfjsLib.OPS.paintImageXObjectRepeat
-      ) {
-        const args = opList.argsArray[i];
-        const w = typeof args[1] === "number" ? args[1] : 0;
-        const h = typeof args[2] === "number" ? args[2] : 0;
-        if (w > 0 && h > 0) {
-          largeImageArea += w * h;
-        }
-      }
-    }
-
-    if (largeImageArea > pageArea * 0.25 && (words.length < 45 || alnum < 220)) {
-      scannedPages.push(p);
-    }
-  }
-  return scannedPages;
-}
-
-// Automatically prepare scanned/partially-selectable PDFs using Gemini 3.5 Flash-Lite (max 5 pages)
-async function autoPrepareScannedPdfIfNeeded() {
-  if (!pdfDoc || !currentFile) return;
-  const scannedPages = await detectUnselectablePages(pdfDoc);
-  const unchecked = scannedPages.filter((p) => !ocrCheckedPages.has(p));
-  if (unchecked.length === 0) return;
-
-  const targetCount = Math.min(5, unchecked.length);
-  showLoader(`Scanned/partial text detected — running Gemini AI OCR on up to ${targetCount} page(s)...`);
-  try {
-    const fd = new FormData();
-    fd.append("file", currentFile);
-    const res = await fetch(`${API_BASE}/api/auto-ocr-pdf`, { method: "POST", body: fd });
-    if (!res.ok) throw new Error();
-
-    const skipped = parseInt(res.headers.get("X-OCR-Skipped") || "0", 10);
-    const ocrPagesStr = res.headers.get("X-OCR-Pages") || "";
-    const ocrBlob = await res.blob();
-
-    ocrPagesStr
-      .split(",")
-      .map((s) => parseInt(s.trim(), 10))
-      .filter((n) => !Number.isNaN(n))
-      .forEach((n) => ocrCheckedPages.add(n));
-
-    currentFile = new File([ocrBlob], currentFile.name, { type: "application/pdf" });
-    const buf = await ocrBlob.arrayBuffer();
-    pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
-
-    const skipNote = skipped > 0 ? ` (${skipped} extra scanned page(s) skipped due to 5-page limit)` : "";
-    document.getElementById("statusBar").textContent =
-      ocrPagesStr
-        ? `Auto-OCR ready on page(s): ${ocrPagesStr}${skipNote}.`
-        : "Document text layer ready.";
-  } catch {
-    document.getElementById("statusBar").textContent =
-      "Loaded PDF (auto-OCR unavailable; check server GEMINI_API_KEY).";
-  } finally {
-    hideLoader();
-  }
 }
 
 // Top Navigation Tabs
@@ -150,7 +63,7 @@ document.querySelectorAll(".tab").forEach((btn) => {
 
     if (btn.dataset.mode === "studio" && currentFile) {
       if (!pdfDoc) {
-        await loadPdfBlob(currentFile, currentFile.name, true);
+        await loadPdfBlob(currentFile, currentFile.name);
       } else {
         await renderPage(currentPage);
       }
@@ -176,7 +89,7 @@ document.querySelectorAll(".pill").forEach((pill) => {
   });
 });
 
-// Render PDF Page on Canvas
+// Render PDF Page Instantaneously in Browser via pdf.js
 async function renderPage(num) {
   if (!pdfDoc) return;
   const page = await pdfDoc.getPage(num);
@@ -204,15 +117,11 @@ async function renderPage(num) {
   }
 }
 
-async function loadPdfBlob(blob, filename = "edited.pdf", runAutoOcr = false) {
+async function loadPdfBlob(blob, filename = "edited.pdf") {
   currentFile = new File([blob], filename, { type: "application/pdf" });
   const buf = await blob.arrayBuffer();
   pdfDoc = await pdfjsLib.getDocument({ data: buf }).promise;
   if (currentPage > pdfDoc.numPages) currentPage = pdfDoc.numPages;
-
-  if (runAutoOcr) {
-    await autoPrepareScannedPdfIfNeeded();
-  }
   await renderPage(currentPage);
 }
 
@@ -221,10 +130,9 @@ document.getElementById("studioFileInput").addEventListener("change", async (e) 
   const file = e.target.files[0];
   if (!file) return;
   currentPage = 1;
-  ocrCheckedPages.clear();
   selectedBlock = null;
+  await loadPdfBlob(file, file.name);
   document.getElementById("statusBar").textContent = `Loaded: ${file.name}`;
-  await loadPdfBlob(file, file.name, true);
 });
 
 document.getElementById("downloadCurrentBtn").addEventListener("click", () => {
@@ -272,7 +180,7 @@ document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
   try {
     const res = await fetch(`${API_BASE}/api/add-text`, { method: "POST", body: fd });
     if (!res.ok) throw new Error();
-    await loadPdfBlob(await res.blob(), "edited.pdf", false);
+    await loadPdfBlob(await res.blob(), "edited.pdf");
     document.getElementById("statusBar").textContent = "Text added! Tap Save PDF when done.";
   } catch {
     alert("Failed to add text. Check backend connection.");
@@ -281,7 +189,7 @@ document.getElementById("pdfCanvas").addEventListener("click", async (e) => {
   }
 });
 
-// TOOL B: Fetch & Highlight Existing or Auto-OCR'd Text Blocks for Editing
+// TOOL B: Fetch & Highlight Selectable Text Blocks for Editing
 async function loadEditableTextBlocks() {
   if (!currentFile || !currentViewport) return;
   const overlay = document.getElementById("textOverlayLayer");
@@ -293,13 +201,10 @@ async function loadEditableTextBlocks() {
   fd.append("file", currentFile);
   fd.append("page_num", currentPage - 1);
 
-  showLoader("Detecting editable text blocks (running Gemini OCR if scanned)...");
+  showLoader("Detecting selectable text blocks...");
   try {
     const res = await fetch(`${API_BASE}/api/get-text-blocks`, { method: "POST", body: fd });
     const data = await res.json();
-    if (data.ocr_ran) {
-      ocrCheckedPages.add(currentPage);
-    }
     (data.blocks || []).forEach((blk) => {
       const [x0, y0, x1, y1] = blk.bbox;
       const box = document.createElement("div");
@@ -320,9 +225,8 @@ async function loadEditableTextBlocks() {
       });
       overlay.appendChild(box);
     });
-    const sourceLabel = data.ocr_ran ? "via Gemini AI OCR" : "from PDF";
     document.getElementById("statusBar").textContent =
-      `Found ${data.blocks.length} editable text blocks (${sourceLabel}).`;
+      `Found ${data.blocks.length} selectable text blocks.`;
   } catch {
     document.getElementById("statusBar").textContent = "Could not detect text blocks.";
   } finally {
@@ -350,8 +254,8 @@ document.getElementById("applyEditTextBtn").addEventListener("click", async () =
     if (!res.ok) throw new Error();
     selectedBlock = null;
     document.getElementById("applyEditTextBtn").disabled = true;
-    await loadPdfBlob(await res.blob(), "text_edited.pdf", false);
-    document.getElementById("statusBar").textContent = "Text updated while preserving images & tables!";
+    await loadPdfBlob(await res.blob(), "text_edited.pdf");
+    document.getElementById("statusBar").textContent = "Text updated!";
   } catch {
     alert("Error replacing text.");
   } finally {
@@ -386,8 +290,7 @@ document.getElementById("applySkewBtn").addEventListener("click", async () => {
     skewSlider.value = 0;
     document.getElementById("skewVal").textContent = "0.0°";
     document.getElementById("rotate90Select").value = "0";
-    ocrCheckedPages.clear();
-    await loadPdfBlob(await res.blob(), "deskewed.pdf", true);
+    await loadPdfBlob(await res.blob(), "deskewed.pdf");
     document.getElementById("statusBar").textContent = "Pages deskewed/rotated!";
   } catch {
     alert("Skew operation failed.");
@@ -444,7 +347,7 @@ document.getElementById("pdfToDocxBtn").addEventListener("click", async () => {
   if (!file) return alert("Open or select a PDF file first.");
   const fd = new FormData();
   fd.append("file", file);
-  showLoader("Converting PDF to Word (.docx) with auto-OCR & table/image preservation...");
+  showLoader("Converting PDF to Word (.docx)...");
   try {
     const res = await fetch(`${API_BASE}/api/convert/pdf-to-docx`, { method: "POST", body: fd });
     if (res.ok) triggerDownload(await res.blob(), "converted.docx");
