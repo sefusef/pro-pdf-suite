@@ -31,7 +31,7 @@ app.add_middleware(
 
 MAX_FILE_SIZE = 40 * 1024 * 1024  # 40 MB
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash").strip()
 
 
 async def read_bytes(file: UploadFile) -> bytes:
