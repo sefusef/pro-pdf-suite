@@ -1,18 +1,25 @@
+import base64
+import csv
+from html.parser import HTMLParser
 import io
+import json
 import os
+import re
 import subprocess
 import tempfile
-import zipfile
 from typing import List
+from urllib import error, request
+import zipfile
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+import openpyxl
+from pdf2docx import Converter
 from PIL import Image
 import pymupdf
-from pdf2docx import Converter
 
-app = FastAPI(title="ProPDF Studio Fast Engine", version="4.0.0")
+app = FastAPI(title="ProPDF Studio & Welearn AI Engine", version="4.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,6 +30,8 @@ app.add_middleware(
 )
 
 MAX_FILE_SIZE = 40 * 1024 * 1024  # 40 MB
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 
 async def read_bytes(file: UploadFile) -> bytes:
@@ -58,9 +67,283 @@ def parse_page_ranges(range_str: str, total_pages: int) -> List[int]:
     return sorted(pages)
 
 
+class TableExtractor(HTMLParser):
+    """Extracts rows/cells from HTML <table> elements as a fallback for Excel conversion."""
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self._row = None
+        self._cell = None
+        self._in_cell = False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "tr":
+            self._row = []
+        elif t in ("td", "th") and self._row is not None:
+            self._in_cell = True
+            self._cell = []
+
+    def handle_data(self, data):
+        if self._in_cell and self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            self._row.append("".join(self._cell).strip())
+            self._in_cell = False
+            self._cell = None
+        elif t == "tr" and self._row is not None:
+            if any(c != "" for c in self._row):
+                self.rows.append(self._row)
+            self._row = None
+
+
+def call_gemini_server(
+    contents,
+    system_instruction="",
+    response_schema=None,
+    response_mime_type=None,
+    model=None,
+):
+    if not GEMINI_API_KEY:
+        raise RuntimeError("GEMINI_API_KEY is not configured in server environment variables.")
+
+    model_name = (model or DEFAULT_MODEL).strip()
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+    )
+
+    payload = {"contents": contents}
+    if system_instruction:
+        payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+
+    if response_schema or response_mime_type:
+        gen_cfg = {"temperature": 0.1}
+        if response_mime_type:
+            gen_cfg["responseMimeType"] = response_mime_type
+        if response_schema:
+            gen_cfg["responseSchema"] = response_schema
+        payload["generationConfig"] = gen_cfg
+
+    req = request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    try:
+        with request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(err_body)
+            msg = err_json.get("error", {}).get("message") or err_body
+        except Exception:
+            msg = err_body or str(http_err)
+        raise RuntimeError(f"Gemini API error ({http_err.code}): {msg}")
+    except Exception as exc:
+        raise RuntimeError(f"Failed to reach Gemini API: {exc}")
+
+    candidates = data.get("candidates") or []
+    parts = (candidates[0].get("content") or {}).get("parts") or [] if candidates else []
+    return "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+
+
+def wrap_html_for_word(html_body: str, title: str = "Academic Document") -> str:
+    cleaned = re.sub(
+        r"^\s*```(?:html)?\s*|\s*```\s*$", "", html_body.strip(), flags=re.IGNORECASE
+    )
+    return f"""<!DOCTYPE html>
+<html xmlns:v="urn:schemas-microsoft-com:vml"
+      xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+  <meta charset="utf-8">
+  <title>{title}</title>
+  <style>
+    @page {{ size: A4; margin: 15mm; }}
+    body {{ font-family: 'DejaVu Sans', 'Calibri', 'Times New Roman', serif; line-height: 1.6; color: #111; }}
+    .exam-header {{ text-align: center; border-bottom: 2px solid #000; margin-bottom: 20px; padding-bottom: 10px; font-weight: bold; }}
+    .section-head {{ font-weight: bold; text-decoration: underline; margin-top: 25px; display: block; text-transform: uppercase; }}
+    table {{ width: 100%; border-collapse: collapse; margin: 15px 0; border: 1px solid #000; }}
+    th, td {{ border: 1px solid #000; padding: 8px; vertical-align: top; }}
+    img, svg {{ display: block; margin: 10px auto; max-width: 100%; height: auto; }}
+  </style>
+</head>
+<body>
+  <div class="container">{cleaned}</div>
+</body>
+</html>"""
+
+
+def html_to_docx_bytes(html_doc: str) -> bytes:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        html_path = os.path.join(tmpdir, "doc.html")
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(html_doc)
+
+        proc = subprocess.run(
+            ["libreoffice", "--headless", "--convert-to", "docx", "--outdir", tmpdir, html_path],
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        docx_path = os.path.join(tmpdir, "doc.docx")
+        if proc.returncode != 0 or not os.path.exists(docx_path):
+            raise RuntimeError(f"LibreOffice DOCX conversion failed: {proc.stderr or proc.stdout}")
+
+        with open(docx_path, "rb") as f:
+            return f.read()
+
+
+def build_xlsx_bytes(raw_text: str = "", html_text: str = "", sheet_name: str = "Sheet1") -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = (sheet_name or "Sheet1")[:31]
+
+    rows = []
+    text_source = (raw_text or "").strip()
+
+    if text_source:
+        cleaned = re.sub(
+            r"^\s*```(?:tsv|csv|text)?\s*|\s*```\s*$", "", text_source, flags=re.IGNORECASE
+        )
+        lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+        if lines:
+            delimiter = "\t" if any("\t" in ln for ln in lines) else ","
+            rows = [r for r in csv.reader(lines, delimiter=delimiter) if any(c.strip() for c in r)]
+
+    if not rows and html_text:
+        parser = TableExtractor()
+        parser.feed(html_text)
+        rows = parser.rows
+
+    if not rows and text_source:
+        rows = [[ln] for ln in text_source.splitlines()]
+
+    for r_idx, row in enumerate(rows, start=1):
+        for c_idx, val in enumerate(row, start=1):
+            cell_str = val.strip()
+            if re.fullmatch(r"-?\d+", cell_str):
+                typed = int(cell_str)
+            else:
+                try:
+                    typed = float(cell_str)
+                except ValueError:
+                    typed = cell_str
+            ws.cell(row=r_idx, column=c_idx, value=typed)
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf.getvalue()
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "ocr": False}
+    return {"status": "ok", "ocr": False, "ai_configured": bool(GEMINI_API_KEY)}
+
+
+# --- SERVER-SIDE AI & DOCUMENT CONVERSION ENDPOINTS ---
+@app.post("/ai.py")
+@app.post("/api/ai")
+async def ai_endpoint(req: Request):
+    try:
+        body = await req.json()
+        contents = body.get("contents")
+        if not contents:
+            raise HTTPException(status_code=400, detail="Missing 'contents' in request payload.")
+
+        text = call_gemini_server(
+            contents=contents,
+            system_instruction=body.get("systemInstruction", ""),
+            response_schema=body.get("responseSchema"),
+            response_mime_type=body.get("responseMimeType"),
+            model=body.get("model"),
+        )
+        return {"text": text}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/ai.py/convert/word")
+@app.post("/api/convert/word")
+async def convert_word_endpoint(req: Request):
+    try:
+        body = await req.json()
+        html_content = body.get("html", "")
+        use_docx = bool(body.get("asDocx", False))
+        default_ext = ".docx" if use_docx else ".doc"
+
+        raw_name = body.get("filename") or f"Academic_Document{default_ext}"
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+        if not safe_name.lower().endswith((".doc", ".docx")):
+            safe_name += default_ext
+
+        wrapped_html = wrap_html_for_word(html_content, title=safe_name)
+
+        if use_docx or safe_name.lower().endswith(".docx"):
+            doc_bytes = html_to_docx_bytes(wrapped_html)
+            media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        else:
+            doc_bytes = wrapped_html.encode("utf-8")
+            media_type = "application/msword"
+
+        if body.get("asBase64"):
+            return JSONResponse({
+                "filename": safe_name,
+                "mimeType": media_type,
+                "base64": base64.b64encode(doc_bytes).decode("ascii"),
+            })
+
+        return Response(
+            content=doc_bytes,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/ai.py/convert/excel")
+@app.post("/api/convert/excel")
+async def convert_excel_endpoint(req: Request):
+    try:
+        body = await req.json()
+        raw_text = body.get("rawText", "")
+        html_text = body.get("html", "")
+        sheet_name = body.get("sheetName") or "Data"
+        raw_name = body.get("filename") or "Exported_Data.xlsx"
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+        if not safe_name.lower().endswith(".xlsx"):
+            safe_name = re.sub(r"\.(xls|csv|tsv)$", "", safe_name, flags=re.IGNORECASE) + ".xlsx"
+
+        xlsx_bytes = build_xlsx_bytes(raw_text=raw_text, html_text=html_text, sheet_name=sheet_name)
+        media_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+        if body.get("asBase64"):
+            return JSONResponse({
+                "filename": safe_name,
+                "mimeType": media_type,
+                "base64": base64.b64encode(xlsx_bytes).decode("ascii"),
+            })
+
+        return Response(
+            content=xlsx_bytes,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 # 1. ADD NEW TEXT
@@ -141,7 +424,6 @@ async def replace_text(
         raise HTTPException(status_code=400, detail="Invalid page number.")
 
     page = doc[page_num]
-    # Add tiny vertical breathing room so ascenders/descenders don't clip or overflow
     pad_y = max(2.0, font_size * 0.2)
     rect = pymupdf.Rect(
         max(0.0, x0 - 1.0),
@@ -156,7 +438,6 @@ async def replace_text(
     clean_text = new_text.strip()
     if clean_text:
         rgb = hex_to_rgb(color_hex)
-        # Try textbox first; if box is too short for the requested font_size, draw directly at baseline
         rc = page.insert_textbox(
             rect,
             clean_text,
@@ -187,6 +468,7 @@ async def replace_text(
         media_type="application/pdf",
         headers={"Content-Disposition": "attachment; filename=text_edited.pdf"},
     )
+
 
 # 5. MERGE PDFS
 @app.post("/api/merge")
