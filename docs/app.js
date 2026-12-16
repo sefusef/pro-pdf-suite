@@ -24,6 +24,20 @@ function hideLoader() {
 }
 
 function triggerDownload(blob, filename) {
+  if (window.AndroidPrint && typeof window.AndroidPrint.saveFileToTimePro === "function") {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const base64Data = typeof reader.result === "string" ? reader.result : "";
+      window.AndroidPrint.saveFileToTimePro(
+        base64Data,
+        filename || "TimePro_Document.pdf",
+        blob.type || "application/pdf"
+      );
+    };
+    reader.readAsDataURL(blob);
+    return;
+  }
+
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -31,6 +45,7 @@ function triggerDownload(blob, filename) {
   a.click();
   URL.revokeObjectURL(url);
 }
+
 
 function syncSharedFileUI() {
   const label = currentFile
