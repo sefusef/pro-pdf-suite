@@ -159,9 +159,6 @@ def wrap_html_for_word(html_body: str, title: str = "Academic Document") -> str:
     cleaned = re.sub(
         r"^\s*```(?:html)?\s*|\s*```\s*$", "", html_body.strip(), flags=re.IGNORECASE
     )
-    if re.search(r"<\s*html[\s>]", cleaned, flags=re.IGNORECASE):
-        return cleaned
-
     return f"""<!DOCTYPE html>
 <html xmlns:v="urn:schemas-microsoft-com:vml"
       xmlns:o="urn:schemas-microsoft-com:office:office"
@@ -184,6 +181,7 @@ def wrap_html_for_word(html_body: str, title: str = "Academic Document") -> str:
   <div class="container">{cleaned}</div>
 </body>
 </html>"""
+
 
 def html_to_docx_bytes(html_doc: str) -> bytes:
     with tempfile.TemporaryDirectory() as tmpdir:
