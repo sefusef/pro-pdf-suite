@@ -181,26 +181,44 @@ def wrap_html_for_word(html_body: str, title: str = "Academic Document") -> str:
   <div class="container">{cleaned}</div>
 </body>
 </html>"""
-
-
 def html_to_docx_bytes(html_doc: str) -> bytes:
     with tempfile.TemporaryDirectory() as tmpdir:
         html_path = os.path.join(tmpdir, "doc.html")
         with open(html_path, "w", encoding="utf-8") as f:
             f.write(html_doc)
 
+        profile_dir = os.path.join(tmpdir, "lo_profile")
+        env = os.environ.copy()
+        env["HOME"] = tmpdir
+        env["TMPDIR"] = tmpdir
+
         proc = subprocess.run(
-            ["libreoffice", "--headless", "--convert-to", "docx", "--outdir", tmpdir, html_path],
+            [
+                "libreoffice",
+                "--headless",
+                "--norestore",
+                "--nofirststartwizard",
+                f"-env:UserInstallation=file://{profile_dir}",
+                "--infilter=HTML",
+                "--convert-to",
+                "docx:MS Word 2007 XML",
+                "--outdir",
+                tmpdir,
+                html_path,
+            ],
             capture_output=True,
             text=True,
+            env=env,
             timeout=90,
         )
         docx_path = os.path.join(tmpdir, "doc.docx")
         if proc.returncode != 0 or not os.path.exists(docx_path):
-            raise RuntimeError(f"LibreOffice DOCX conversion failed: {proc.stderr or proc.stdout}")
+            detail = (proc.stderr or proc.stdout or "LibreOffice produced no .docx output").strip()
+            raise RuntimeError(f"LibreOffice DOCX conversion failed: {detail}")
 
         with open(docx_path, "rb") as f:
             return f.read()
+
 
 
 def build_xlsx_bytes(raw_text: str = "", html_text: str = "", sheet_name: str = "Sheet1") -> bytes:
