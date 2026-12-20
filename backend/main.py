@@ -32,6 +32,82 @@ app.add_middleware(
 MAX_FILE_SIZE = 40 * 1024 * 1024  # 40 MB
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "").strip()
+RESEND_FROM_EMAIL = os.environ.get("RESEND_FROM_EMAIL", "onboarding@resend.dev").strip()
+
+
+def send_email_resend(
+    to_email: str,
+    subject: str,
+    html_body: str,
+    attachment_bytes: bytes = None,
+    filename: str = None,
+):
+    if not RESEND_API_KEY:
+        raise RuntimeError("RESEND_API_KEY is not configured in Render environment variables.")
+
+    payload = {
+        "from": RESEND_FROM_EMAIL,
+        "to": [to_email],
+        "subject": subject,
+        "html": html_body,
+    }
+
+    if attachment_bytes and filename:
+        payload["attachments"] = [
+            {
+                "filename": filename,
+                "content": base64.b64encode(attachment_bytes).decode("ascii"),
+            }
+        ]
+
+    req = request.Request(
+        "https://api.resend.com/emails",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {RESEND_API_KEY}",
+            "Content-Type": "application/json",
+            "User-Agent": "pro-pdf-suite/4.1",
+        },
+        method="POST",
+    )
+
+    try:
+        with request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except error.HTTPError as http_err:
+        err_body = http_err.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Resend API error ({http_err.code}): {err_body}")
+
+
+@app.post("/api/send-email")
+async def send_email_endpoint(req: Request):
+    body = await req.json()
+    to_email = (body.get("to") or "").strip()
+    subject = (body.get("subject") or "Shule Assistant Document").strip()
+    html_body = body.get("html") or "<p>Your document is attached.</p>"
+    filename = (body.get("filename") or "").strip() or None
+    base64_file = body.get("base64")
+
+    if not to_email:
+        raise HTTPException(status_code=400, detail="Missing recipient email.")
+
+    attachment_bytes = None
+    if base64_file:
+        clean_b64 = base64_file.split(",", 1)[1] if "," in base64_file else base64_file
+        attachment_bytes = base64.b64decode(clean_b64)
+
+    try:
+        result = send_email_resend(
+            to_email=to_email,
+            subject=subject,
+            html_body=html_body,
+            attachment_bytes=attachment_bytes,
+            filename=filename,
+        )
+        return {"status": "sent", "provider_response": result}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
 
 
 async def read_bytes(file: UploadFile) -> bytes:
